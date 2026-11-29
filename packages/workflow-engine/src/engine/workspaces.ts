@@ -1,10 +1,10 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
-import { access, mkdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
+import { access, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { workflowDigest } from './digest';
-import { MAX_WORKSPACES, MAX_WORKSPACE_RECORDS, TRAIN_HALT_POLL_MS, TRAIN_LEDGER_KEPT, TRAIN_RETRY_DELAYS_MS, TRAIN_SLOW_CHECK_EXTRA_MS, TRAIN_SLOW_CHECK_FACTOR, TRAIN_STALE_LOCK_MS, TRAIN_STALL_WAIT_MS, TRAIN_USUAL_CHECKS, TRAIN_USUAL_CHECKS_MIN, WORKSPACE_CHECKOUT_PROCESSES, WORKSPACE_CHECKOUT_SLOTS, WORKSPACE_LARGE_CHECKOUTS } from './limits';
+import { MAX_WORKSPACES, MAX_WORKSPACE_RECORDS, TRAIN_HALT_POLL_MS, TRAIN_LEDGER_KEPT, TRAIN_PACK_GC_PID_MS, TRAIN_PACK_LOOSE_OBJECTS, TRAIN_PACK_STALE_LOCK_MS, TRAIN_RETRY_DELAYS_MS, TRAIN_SLOW_CHECK_EXTRA_MS, TRAIN_SLOW_CHECK_FACTOR, TRAIN_STALE_LOCK_MS, TRAIN_STALL_WAIT_MS, TRAIN_USUAL_CHECKS, TRAIN_USUAL_CHECKS_MIN, WORKSPACE_CHECKOUT_PROCESSES, WORKSPACE_CHECKOUT_SLOTS, WORKSPACE_LARGE_CHECKOUTS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
 import { largeCheckout, writeCheckout, type CheckoutGit } from './workspace-checkout';
 import { nodeProcesses, records, workspaceCommand, type CommandOutput, type CommandResult } from './workspace-process';
@@ -169,7 +169,7 @@ export interface WorkspacePlaces {
   /** The directory wsfs workspaces keep what they change in, asked for when a workflow's first one in a repository is made. */
   wsfsStateRoot?: () => string | undefined;
 }
-export interface TrainTiming { retryDelaysMs: readonly number[]; staleLockMs: number; haltPollMs: number; slowCheckFactor: number; slowCheckExtraMs: number; stallWaitMs: number }
+export interface TrainTiming { retryDelaysMs: readonly number[]; staleLockMs: number; haltPollMs: number; slowCheckFactor: number; slowCheckExtraMs: number; stallWaitMs: number; packLooseObjects: number; packStaleLockMs: number }
 /** What Git says when the index of a worktree cannot be read at all. */
 const INDEX_UNREADABLE = /index file smaller than expected|index file corrupt|bad index file sha1 signature|bad signature 0x|bad index version/;
 type CheckFailure = { commands: WorkspaceChecks['commands']; reason?: string };
@@ -228,6 +228,12 @@ export class WorkflowWorkspaces {
   private readonly awaited = new Map<string, number>();
   /** What `mirror` last wrote for each train, and whose queue it is once the train holds no submission to tell by. */
   private readonly lives = new Map<string, { workflow: string; repository: string; data: string }>();
+  /** The repositories whose loose objects are being looked at or packed behind a train (see `pack`). */
+  private readonly packing = new Map<string, Promise<void>>();
+  /** Why the last packing of a repository failed, as the main agent was told; gone once one succeeds. */
+  private readonly unpacked = new Map<string, string>();
+  /** Where each repository keeps its objects, and the directory its worktrees share. */
+  private readonly stores = new Map<string, { objects: string; common: string }>();
   private closed = false;
   private readonly timing: TrainTiming;
   /** The workspaces that wsfs serves from the object database, for `isolation: "wsfs"`. */
@@ -239,7 +245,8 @@ export class WorkflowWorkspaces {
 
   constructor(path: string, private readonly directory: string, private readonly processes: WorkflowProcesses = nodeProcesses, timing: Partial<TrainTiming> = {}, private readonly places: WorkspacePlaces = {}) {
     this.timing = { retryDelaysMs: TRAIN_RETRY_DELAYS_MS, staleLockMs: TRAIN_STALE_LOCK_MS, haltPollMs: TRAIN_HALT_POLL_MS,
-      slowCheckFactor: TRAIN_SLOW_CHECK_FACTOR, slowCheckExtraMs: TRAIN_SLOW_CHECK_EXTRA_MS, stallWaitMs: TRAIN_STALL_WAIT_MS, ...timing };
+      slowCheckFactor: TRAIN_SLOW_CHECK_FACTOR, slowCheckExtraMs: TRAIN_SLOW_CHECK_EXTRA_MS, stallWaitMs: TRAIN_STALL_WAIT_MS,
+      packLooseObjects: TRAIN_PACK_LOOSE_OBJECTS, packStaleLockMs: TRAIN_PACK_STALE_LOCK_MS, ...timing };
     this.mounts = new WsfsMounts(directory, processes, () => this.places.wsfsStateRoot?.());
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
@@ -1388,6 +1395,7 @@ export class WorkflowWorkspaces {
           this.requeue(train, again);
           train.trouble = undefined; train.halted = undefined;
           this.logTrain(run, 'done');
+          this.tidy(key, batch[0]!.ws.repository);
         } catch (error) {
           train.current = undefined;
           // A train that failed for a reason of its own runs again: its submissions did nothing wrong, and handing
@@ -1467,6 +1475,66 @@ export class WorkflowWorkspaces {
       + (trouble.mended ? `引擎已清除遗留的 ${trouble.mended}。` : '');
   }
   /** Adds to what the main agent has yet to hear about a train's branch. */
+  /** Packs the repository's loose objects behind the train, which does not wait for it; one packing at a time. */
+  private tidy(key: string, repository: string): void {
+    if (this.closed || this.packing.has(repository)) return;
+    const packing = this.pack(key, repository).catch(() => {});
+    this.packing.set(repository, packing); this.pending.add(packing);
+    void packing.finally(() => { this.packing.delete(repository); this.pending.delete(packing); });
+  }
+
+  /**
+   * Packs the loose objects of a repository once there are many. Every commit made in a worktree, every rebase and
+   * every stack of a train writes its objects as files of their own, and nothing packs them: the service runs Git
+   * with `gc.auto=0`, and a repository that many worktrees share is usually set the same way. A day of a large crew
+   * leaves hundreds of thousands of such files, and Git reads each of them with an open of its own. The train is what
+   * runs all the time, so it looks after each of its runs.
+   *
+   * Only loose objects are touched. A batch of them (50,000 at most, Git's figure) goes into one new pack, and the
+   * files that a pack holds are removed; a Git that looked for one of them meanwhile reads the packs again and finds
+   * it there. Nothing is asked about which objects are reachable, so the ones no ref names yet are packed like the
+   * others. No pack is ever removed or rewritten: a process that mapped one long ago still reads it, and not every
+   * file system keeps the data of a removed file for the processes that have it open. The packs this leaves are
+   * joined by a `git gc` at a quiet time.
+   */
+  private async pack(key: string, repository: string): Promise<void> {
+    const { signal } = this.stopping;
+    let store = this.stores.get(repository);
+    if (!store) {
+      const [objects, common] = (await this.git(repository, ['rev-parse', '--path-format=absolute', '--git-path', 'objects', '--git-common-dir'], signal)).stdout.trim().split(/\r?\n/);
+      if (!objects || !common) return;
+      this.stores.set(repository, store = { objects, common });
+    }
+    const { objects, common } = store;
+    // Git's own estimate (`gc --auto`): a name is a hash, so one of the 256 directories holds a 256th of the objects.
+    const sample = (await readdir(join(objects, '17')).catch(() => [])).filter(name => /^[0-9a-f]{38}(?:[0-9a-f]{24})?$/.test(name)).length;
+    if (!sample) return;
+    const set = await this.git(repository, ['config', '--type=int', '--get', 'maintenance.loose-objects.auto'], signal, true);
+    const own = set.code ? Number.NaN : Number(set.stdout.trim());
+    // Git packs "always" on a negative figure; here that is whenever the estimate finds anything.
+    const limit = !Number.isFinite(own) ? this.timing.packLooseObjects : own < 0 ? 1 : own;
+    if (!limit || sample * 256 < limit) return;
+    const age = (file: string) => stat(file).then(found => Date.now() - found.mtimeMs, () => undefined);
+    // A `git gc` that runs packs them itself, and removes them while this would read them.
+    const collecting = await age(join(common, 'gc.pid'));
+    if (collecting !== undefined && collecting < TRAIN_PACK_GC_PID_MS) return;
+    // The lock of `git maintenance`, which guards nothing but another run of it.
+    const lock = join(objects, 'maintenance.lock'), held = await age(lock);
+    if (held !== undefined) { if (held < this.timing.packStaleLockMs) return; await rm(lock, { force: true }); }
+    let result = await this.git(repository, ['maintenance', 'run', '--quiet', '--task=loose-objects'], signal, true);
+    // The task removes the files of an earlier pack before it writes its own; these are the ones of its own.
+    if (!result.code) result = await this.git(repository, ['prune-packed', '--quiet'], signal, true);
+    if (signal.aborted) return;
+    if (!result.code) { this.unpacked.delete(repository); return; }
+    // The main agent hears of a packing that fails once, and again when it fails for another reason.
+    const reason = (result.stderr || result.stdout || (result.signal ? `killed by ${result.signal}` : `exit code ${result.code}`)).trim().slice(0, 600);
+    if (this.unpacked.get(repository) === reason) return;
+    this.unpacked.set(repository, reason);
+    this.say(key, `落地列车没能把仓库（${repository}）里的松散对象（loose object）打包：${reason}\n`
+      + '落地和提交不受影响，但松散对象会继续增加，这个仓库里的 Git 命令会越来越慢。列车每跑完一班会再试一次；'
+      + '原因通常在对象库里（损坏的对象文件、磁盘空间、别的进程留下的锁），排除后不需要另外做什么。');
+  }
+
   private say(key: string, notice: string): void {
     const prior = this.unsaid.get(key);
     this.unsaid.set(key, prior && prior !== notice ? `${prior}\n${notice}` : notice);

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdtemp, mkdir, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2437,5 +2437,104 @@ describe('claim, fix and land through the runtime', () => {
     expect(files).not.toContain('broken.txt');
     expect(await git(repo, 'rev-list', '--min-parents=2', result.branch)).toBe('');
     expect(await git(repo, 'rev-parse', 'HEAD')).toBe(await git(repo, 'rev-parse', 'main'));
+  }, 120_000);
+});
+
+describe('packing the loose objects a crew leaves in the repository', () => {
+  /** The service's Git calls as they start, and a wait for the look at the loose objects that follows a train to end. */
+  const recorded = () => {
+    const calls: string[] = [];
+    const processes: WorkflowProcesses = { ...nodeProcesses, spawn: (command, args, options) => {
+      if (command === 'git') calls.push(args.join(' '));
+      return nodeProcesses.spawn(command, args, options);
+    } };
+    const looked = async (manager: WorkflowWorkspaces, times = 1) => {
+      await vi.waitFor(() => expect(calls.filter(call => call.includes('maintenance.loose-objects.auto'))).toHaveLength(times), { timeout: 20_000, interval: 20 });
+      await vi.waitFor(() => expect((manager as unknown as { packing: Map<string, unknown> }).packing.size).toBe(0), { timeout: 60_000, interval: 20 });
+    };
+    return { calls, processes, looked, packs: () => calls.filter(call => call.includes('maintenance run')).length };
+  };
+  /** An object no ref names, in the one directory of the 256 that the count of loose objects is estimated by. */
+  const sampled = async (repo: string) => {
+    for (let index = 0; ; index++) {
+      const content = `sampled ${index}\n`;
+      if (!createHash('sha1').update(`blob ${content.length}\0${content}`).digest('hex').startsWith('17')) continue;
+      const file = join(repo, '..', `sampled-${index}`); await writeFile(file, content);
+      const id = await git(repo, 'hash-object', '-w', file);
+      expect(id.startsWith('17')).toBe(true);
+      return id;
+    }
+  };
+  const loose = async (repo: string) => Number(/^count: (\d+)/m.exec(await git(repo, 'count-objects', '-v'))![1]);
+  const packs = async (repo: string) => (await readdir(join(repo, '.git', 'objects', 'pack')).catch(() => [])).filter(name => name.endsWith('.pack')).sort();
+
+  it('puts them into a pack of their own after a train, with the ones no ref names, and removes no pack', async () => {
+    const { processes, looked, packs: ran } = recorded();
+    const h = await fixture({ packLooseObjects: 256 }, processes); await h.configure();
+    // A pack the repository had before: it is still there afterwards, under its name.
+    await git(h.repo, 'repack', '-a', '-d', '-q');
+    const before = await packs(h.repo); expect(before).toHaveLength(1);
+    const orphan = await sampled(h.repo);
+    const a = await h.member('a'); await a.commit('a.txt', 'A\n');
+    const report = await a.land(); expect(report).toMatchObject({ status: 'landed' });
+    await looked(h.manager);
+    expect(ran()).toBe(1);
+    const after = await packs(h.repo);
+    expect(after).toEqual(expect.arrayContaining(before));
+    expect(after.filter(name => name.startsWith('loose-'))).toHaveLength(1);
+    expect(await loose(h.repo)).toBe(0);
+    expect(await git(h.repo, 'cat-file', '-t', orphan)).toBe('blob');
+    await git(h.repo, 'fsck', '--no-dangling', '--no-progress');
+    expect(await h.head()).toBe((report as { headCommit: string }).headCommit);
+    expect(await git(h.repo, 'show', `${await h.head()}:a.txt`)).toBe('A');
+    // The member goes on in a repository whose objects moved under it, and the next train finds nothing to pack.
+    await a.update(); await a.commit('a.txt', 'A again\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
+    await vi.waitFor(() => expect((h.manager as unknown as { packing: Map<string, unknown> }).packing.size).toBe(0), { timeout: 20_000, interval: 20 });
+    expect(await git(h.repo, 'show', `${await h.head()}:a.txt`)).toBe('A again');
+  }, 120_000);
+
+  it('leaves them alone while there are few, when the repository says so, and while a git gc or another maintenance runs', async () => {
+    const { processes, looked, packs: ran } = recorded();
+    const h = await fixture({ packLooseObjects: 256, packStaleLockMs: 3_600_000 }, processes); await h.configure();
+    await sampled(h.repo);
+    const a = await h.member('a');
+    let looks = 0;
+    const lands = async () => { await a.commit('a.txt', `${randomUUID()}\n`); expect(await a.land()).toMatchObject({ status: 'landed' }); await looked(h.manager, ++looks); await a.update(); };
+    const objects = join(h.repo, '.git', 'objects');
+    // The repository's own figure is the one that counts: more than there are, then none at all.
+    await git(h.repo, 'config', 'maintenance.loose-objects.auto', '100000'); await lands();
+    await git(h.repo, 'config', 'maintenance.loose-objects.auto', '0'); await lands();
+    await git(h.repo, 'config', '--unset', 'maintenance.loose-objects.auto');
+    await writeFile(join(h.repo, '.git', 'gc.pid'), '1 elsewhere'); await lands();
+    await rm(join(h.repo, '.git', 'gc.pid'));
+    await writeFile(join(objects, 'maintenance.lock'), ''); await lands();
+    expect(ran()).toBe(0);
+    expect(await packs(h.repo)).toEqual([]);
+    // A lock that nobody has touched for longer than a packing takes was left behind: it goes, and the objects are packed.
+    const old = new Date(Date.now() - 4 * 3_600_000); await utimes(join(objects, 'maintenance.lock'), old, old);
+    await lands();
+    expect(ran()).toBe(1);
+    expect(await packs(h.repo)).toHaveLength(1);
+    await expect(access(join(objects, 'maintenance.lock'))).rejects.toThrow();
+  }, 120_000);
+
+  it('tells the main agent once of a packing that fails, and lands as before', async () => {
+    const { processes, looked, packs: ran } = recorded();
+    const h = await fixture({ packLooseObjects: 256 }, processes); await h.configure();
+    const id = await sampled(h.repo);
+    // An object file that cannot be read: Git refuses to pack it, every time.
+    const file = join(h.repo, '.git', 'objects', id.slice(0, 2), id.slice(2));
+    await rm(file, { force: true }); await writeFile(file, 'not an object');
+    const a = await h.member('a');
+    const lands = async (times: number) => { await a.commit('a.txt', `${randomUUID()}\n`); const report = await a.land(); expect(report).toMatchObject({ status: 'landed' }); await looked(h.manager, times); await a.update(); return report; };
+    expect(await lands(1)).not.toHaveProperty('notice');
+    expect(ran()).toBe(1);
+    const second = await lands(2) as { notice?: string };
+    expect(second.notice).toContain('松散对象');
+    expect(second.notice).toContain(h.repo);
+    expect(ran()).toBe(2);
+    // The same failure again is not news.
+    expect(await lands(3)).not.toHaveProperty('notice');
   }, 120_000);
 });

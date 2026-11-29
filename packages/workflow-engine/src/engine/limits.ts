@@ -105,6 +105,18 @@ export const TRAIN_SLOW_CHECK_EXTRA_MS = 300_000;
  * wait is measured by that, with the margins of a slow check, since what the train waits for is a run of some checks.
  */
 export const TRAIN_STALL_WAIT_MS = 600_000;
+/**
+ * How many loose objects a repository holds when a train packs them after its run (see `WorkflowWorkspaces.pack`).
+ * The repository's own `maintenance.loose-objects.auto` is used instead when it is set, and 0 there turns this off.
+ */
+export const TRAIN_PACK_LOOSE_OBJECTS = 10_000;
+/**
+ * A `maintenance.lock` this old was left by a `git maintenance` that is gone: one batch of loose objects is packed
+ * in minutes, and the service stops its own after an hour.
+ */
+export const TRAIN_PACK_STALE_LOCK_MS = 2 * 3_600_000;
+/** How long a `gc.pid` says that a `git gc` runs; Git itself takes an older one for left behind. */
+export const TRAIN_PACK_GC_PID_MS = 12 * 3_600_000;
 /** How many of the latest check runs that passed say how long one usually takes, and how few are enough to say so. */
 export const TRAIN_USUAL_CHECKS = 20;
 export const TRAIN_USUAL_CHECKS_MIN = 3;
