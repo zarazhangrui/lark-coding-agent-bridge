@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdtemp, mkdir, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { callWorkflow, WorkflowRuntime } from '../src';
@@ -2532,7 +2532,8 @@ describe('packing the loose objects a crew leaves in the repository', () => {
     expect(ran()).toBe(1);
     const second = await lands(2) as { notice?: string };
     expect(second.notice).toContain('松散对象');
-    expect(second.notice).toContain(h.repo);
+    // The directory as the service names it: a host may spell the path to it another way than the test does.
+    expect(second.notice).toContain(basename(h.dir));
     expect(ran()).toBe(2);
     // The same failure again is not news.
     expect(await lands(3)).not.toHaveProperty('notice');
