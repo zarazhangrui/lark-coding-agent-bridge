@@ -468,6 +468,8 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       // Whoever plans the item has changed what it asks, whom it is for or what it waits on: the rounds it made before
       // say nothing of the item as it is now.
       if (event.amend || event.assignee || event.dependsOn !== undefined) found.idleClaims = undefined;
+      // Nor does it stay behind the other work of the member that handed it back: when it is due has been said anew.
+      if (event.amend || event.assignee || event.dependsOn !== undefined || event.priority !== undefined) found.handedBack = undefined;
       if (event.settled) {
         found.status = 'completed'; found.result = event.settled.result; found.settledBy = event.settled.by;
         found.error = undefined; found.hold = undefined; found.held = undefined; found.landing = undefined;
@@ -481,7 +483,7 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       const found = item(state, granted.itemId);
       queue(state).claims.push(granted);
       found.generation = granted.generation; found.claimId = granted.id; found.status = 'claimed';
-      found.updatedAt = granted.createdAt; found.error = undefined;
+      found.updatedAt = granted.createdAt; found.error = undefined; found.handedBack = undefined;
       return;
     }
     case 'claim_frozen': {
@@ -509,6 +511,10 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       if (event.counted) found.failures = (found.failures ?? 0) + 1;
       // A claim that left neither progress nor a failure behind is one more round the item made without moving.
       found.idleClaims = !event.counted && ended.progress === found.progress.version ? (found.idleClaims ?? 0) + 1 : undefined;
+      // The member handed it back itself. What the landing queue turns back is released as well, and is not this:
+      // that item is the member's first.
+      const by = event.status === 'released' && !ended.landing ? state.agents?.find(agent => agent.agentId === ended.agentId)?.key : undefined;
+      if (by) found.handedBack = { by, attempt: ended.attemptId };
       found.status = event.retry && (found.failures ?? 0) < found.maxAttempts ? 'pending' : 'failed';
       if (event.retry && found.status === 'failed') found.error = 'Attempt budget exhausted: ' + ended.reason;
       if (found.status === 'failed') settled(state, found, ended.agentId, event.at, 'failed');

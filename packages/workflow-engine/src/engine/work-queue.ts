@@ -452,6 +452,9 @@ export function updateWork(state: WorkflowView, args: Record<string, unknown>, n
     if (item.status === 'completed') throw new Error('Work item is already completed');
     if (item.status === 'claimed') {
       const member = holder(state, item);
+      // Nobody is at work on an item the landing queue holds, so there is no member to stop: its commits are what is in the way.
+      if (state.workQueue?.claims.some(claim => claim.id === item.claimId && claim.landing)) throw new Error(`Work item is with the landing queue, which holds the commits ${member ?? 'a member'} submitted for it: `
+        + 'withdraw_work({key, reason}) takes them out of the queue and returns the item, which is cancelled then, before its member takes it up again; update_work({key, supersededBy}) replaces it where other work takes its place');
       throw new Error(`Work item is claimed${member ? ' by ' + member : ''}; have that member stop and hand it back (tell_worker, for a lead and the main agent; ask otherwise), and cancel the item once it has returned to the queue`);
     }
     emit(state, { type: 'work_cancelled', itemIds: [item.id], at: now, reason: `Cancelled by ${by}` + (reason ? ': ' + reason : '') });
@@ -655,11 +658,16 @@ export function availableWork(state: WorkflowView, name?: string): ItemView[] {
 /**
  * What a queue holds for one member, in the order claim_work hands it out: the items that are for this member come
  * first, whatever their priority, and the ones kept for another member are left out. The rest follow as
- * `availableWork` orders them.
+ * `availableWork` orders them. What this member handed back as it was in this turn (`handedBack`, in `attemptId`)
+ * comes after all of that: it said that the item is not for now, and an item that came straight back would be handed
+ * back again, round after round. With nothing else left the member is handed it again, and in its next turn the item
+ * is where it was, so that an item only this member can take does not wait behind the whole queue.
  */
-function workFor(state: WorkflowView, name: string | undefined, member: string | undefined): ItemView[] {
+function workFor(state: WorkflowView, name: string | undefined, member: string | undefined, attemptId?: string): ItemView[] {
   const open = availableWork(state, name).filter(item => { const kept = keptFor(state, item); return !kept || kept === member; });
-  return member === undefined ? open : [...open.filter(item => item.assignee === member), ...open.filter(item => item.assignee !== member)];
+  if (member === undefined) return open;
+  const rank = (item: ItemView) => (item.handedBack?.by === member && item.handedBack.attempt === attemptId ? 2 : 0) + (item.assignee === member ? 0 : 1);
+  return open.map((item, at) => ({ item, at })).sort((a, b) => rank(a.item) - rank(b.item) || a.at - b.at).map(({ item }) => item);
 }
 
 /**
@@ -1053,7 +1061,7 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
     if (held && (itemById(state, held.itemId).queue ?? 'default') !== name) throw new Error('Member already has a claim in another queue');
     let claim: Pick<WorkClaim, 'id' | 'generation'> | undefined = held;
     if (!claim) {
-      const item = workFor(state, name, member)[0];
+      const item = workFor(state, name, member, attemptId)[0];
       if (item) {
         if (claims.length >= WORK_MAX_CLAIMS) throw new Error('Work claim history limit reached');
         const granted: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: task.agentId, taskId: task.taskId, attemptId,

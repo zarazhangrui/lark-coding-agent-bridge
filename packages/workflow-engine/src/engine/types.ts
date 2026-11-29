@@ -425,6 +425,12 @@ export interface WorkflowWorkItem {
   failures?: number;
   /** Claims in a row that ended with neither saved progress nor a counted failure: the item goes round without moving. */
   idleClaims?: number;
+  /**
+   * The member that last handed the item back as it was (release_claim), and the attempt of its turn it did so in. For
+   * the rest of that turn the item comes after the member's other work; in its next turn, and to everyone else, it is
+   * where it was. Being claimed clears it, and so does a change by whoever plans the item.
+   */
+  handedBack?: { by: string; attempt: string };
   /** How often the item was amended since it was added (title, input, writes, resources). */
   revision?: number;
   status: 'pending' | 'claimed' | 'completed' | 'failed' | 'cancelled';

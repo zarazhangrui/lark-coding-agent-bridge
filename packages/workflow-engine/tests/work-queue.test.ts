@@ -400,6 +400,69 @@ describe('work that is for one member', () => {
     expect(page.items.find(item => item.key === 'bug')).toMatchObject({ origin: 'mine', assignee: 'B', by: 'A' });
     expect(await h.call('search_work', { query: 'mine built' })).toMatchObject({ items: [{ key: 'mine', doneBy: 'B' }] });
   });
+
+  it('hands a member the item it gave back after its other work for the rest of that turn, and to the others, after a new direction and in its next turn as before', async () => {
+    const h = harness(); await h.start();
+    await h.work('enqueue', { key: 'x', title: 'X', assignee: 'B', priority: 5 });
+    await h.work('enqueue', { key: 'y', title: 'Y', assignee: 'B' });
+    await h.work('enqueue', { key: 'z', title: 'Z' });
+    for (const member of ['A', 'B']) await h.create(member);
+    await h.run(2);
+    const [a, b] = h.requests;
+    const item = (key: string) => h.state().workQueue!.items.find(found => found.key === key)!;
+    const back = async (grant: Grant) => { await h.send(b!, 'release_claim', { ...token(grant), reason: 'another item first' }); };
+    const x = (await h.claim(b!))!;
+    expect(x.item.key).toBe('x');
+    await back(x);
+    expect(item('x')).toMatchObject({ status: 'pending', handedBack: { by: 'B', attempt: b!.attemptId }, idleClaims: 1 });
+    // What B gave back is not what it is handed next: its other item is, and then what is anyone's.
+    const y = (await h.claim(b!))!;
+    expect(y.item.key).toBe('y');
+    await back(y);
+    const z = (await h.claim(b!))!;
+    expect(z.item.key).toBe('z');
+    await back(z);
+    // With nothing else left it gets them again, in the order they had; an item that is taken is no longer one given back.
+    const again = (await h.claim(b!))!;
+    expect(again.item.key).toBe('x');
+    expect(item('x').handedBack).toBeUndefined();
+    expect(item('x').idleClaims).toBe(1);
+    // To another member the items B gave back are what they were.
+    expect(((await h.claim(a!))!).item.key).toBe('y');
+    // Whoever plans an item says anew when it is due: it is no longer behind the rest for the member that gave it back.
+    await back(again);
+    expect(item('x').handedBack).toMatchObject({ by: 'B' });
+    expect(item('z').handedBack).toMatchObject({ by: 'B' });
+    await h.call('update_work', { key: 'z', priority: 50 });
+    expect(item('z').handedBack).toBeUndefined();
+    const z2 = (await h.claim(b!))!;
+    expect(z2.item.key).toBe('z');
+    await h.send(b!, 'complete_work', { ...token(z2), result: 'done' });
+    // In its next turn the item is where it was: it does not wait behind whatever the queue holds by then.
+    await h.work('enqueue', { key: 'later', title: 'Later', priority: 9 });
+    expect(item('x').handedBack).toMatchObject({ by: 'B', attempt: b!.attemptId });
+    await h.finish(b!);
+    await h.create('B', 'consumer-B-2'); await h.run(3);
+    expect(h.requests[2]!.attemptId).not.toBe(b!.attemptId);
+    expect(((await h.claim(h.requests[2]!))!).item.key).toBe('x');
+  });
+
+  it('does not hand an item back to the member that waits for another one with it', async () => {
+    const h = harness(); await h.start();
+    await h.work('enqueue', { key: 'x', title: 'X', assignee: 'B' });
+    await h.work('enqueue', { key: 'y', title: 'Y', assignee: 'B' });
+    await h.create('B'); await h.run(1);
+    const b = h.requests[0]!;
+    const x = (await h.claim(b))!;
+    await h.send(b, 'release_claim', { ...token(x), reason: 'needs y', waitFor: ['y'] });
+    // The item waits for what it named, which is what orders it from now on.
+    expect(h.state().workQueue!.items[0]).toMatchObject({ status: 'pending', dependsOn: ['y'] });
+    expect(h.state().workQueue!.items[0]!.handedBack).toBeUndefined();
+    const y = (await h.claim(b))!;
+    expect(y.item.key).toBe('y');
+    await h.send(b, 'complete_work', { ...token(y), result: 'done' });
+    expect(((await h.claim(b))!).item.key).toBe('x');
+  });
 });
 
 describe('the paths work items expect to change', () => {
