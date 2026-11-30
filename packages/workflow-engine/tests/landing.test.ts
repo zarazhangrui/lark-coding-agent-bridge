@@ -89,6 +89,18 @@ async function fixture(timing: Partial<TrainTiming> = {}, processes?: WorkflowPr
   const branch = async () => ((await manager.configure(ctx, {})) as LandingChange).landing.branches[0]!;
   return { dir, repo, base, state, manager, ctx, op, member, configure, head, logged, runs, together, waiting, gate, log, trains, branch };
 }
+/** Holds the train of `blocker` at its gated checks while the others join the queue one after the other, so the next train carries them in that order. */
+async function queued(h: Awaited<ReturnType<typeof fixture>>, blocker: { land: () => Promise<LandReport> }, members: Array<{ land: () => Promise<LandReport> }>) {
+  await rm(h.gate, { force: true });
+  const before = (await h.runs()).length, first = blocker.land(), rest: Array<Promise<LandReport>> = [];
+  await vi.waitFor(async () => expect(await h.runs()).toHaveLength(before + 1), { timeout: 20_000, interval: 20 });
+  for (const member of members) {
+    rest.push(member.land());
+    await vi.waitFor(() => expect(h.waiting()).toBe(rest.length), { timeout: 20_000, interval: 20 });
+  }
+  await writeFile(h.gate, '');
+  return [await first, ...await Promise.all(rest)];
+}
 
 describe('landing members\' work on a shared branch', () => {
   it('lands many worktrees at once without losing or reordering anyone\'s commits', async () => {
@@ -199,6 +211,40 @@ describe('landing members\' work on a shared branch', () => {
     const conflict = reports.find(report => report.status === 'conflict') as Extract<LandReport, { status: 'conflict' }>;
     expect(conflict.targetCommit).toBe(await h.head());
     expect(conflict.detail).toContain('shared.txt');
+    // The train that landed the one answers the other: what it clashed with is on the branch now.
+    expect((await h.trains(1))[0]!.submissions.map(submission => submission.outcome).sort()).toEqual(['conflict', 'landed']);
+  }, 60_000);
+
+  it('answers a submission that no longer applies to the branch on the train that finds it, behind one that lands', async () => {
+    const h = await fixture(); await h.configure([h.logged('', true)]);
+    const [first, ahead, stale] = await Promise.all([h.member('first'), h.member('ahead'), h.member('stale')]);
+    await first.commit('shared.txt', 'first\n'); await ahead.commit('ahead.txt', 'x\n'); await stale.commit('shared.txt', 'stale\n');
+    // The two join the queue while the train of `first` is at its checks: they were stacked on the branch as it was before.
+    const [landed, went, clash] = await queued(h, first, [ahead, stale]);
+    expect(landed).toMatchObject({ status: 'landed', commits: 1 });
+    expect(went).toMatchObject({ status: 'landed', commits: 1 });
+    // It stood behind a submission that was stacked, and is not kept for the next train to hear the same at its head.
+    expect(clash).toMatchObject({ status: 'conflict', targetCommit: (landed as Extract<LandReport, { status: 'landed' }>).headCommit });
+    expect((clash as Extract<LandReport, { status: 'conflict' }>).detail).toContain('shared.txt');
+    const ledger = await h.trains();
+    expect(ledger).toHaveLength(2);
+    expect(ledger[0]).toMatchObject({ outcome: 'done', checks: [{ submissions: 1, passed: true }],
+      submissions: [{ member: 'ahead', outcome: 'landed' }, { member: 'stale', outcome: 'conflict' }] });
+    expect(await h.runs()).toHaveLength(2);
+  }, 60_000);
+
+  it('tries a submission on the next train when the one it clashed with was turned back', async () => {
+    const h = await fixture(); await h.configure([h.logged(`if(fs.existsSync('bad.txt'))process.exit(1)`, true)]);
+    const [first, bad, b] = await Promise.all([h.member('first'), h.member('bad'), h.member('b')]);
+    await first.commit('first.txt', 'x\n'); await bad.commit('shared.txt', 'bad\n'); await bad.commit('bad.txt', 'x\n'); await b.commit('shared.txt', 'B\n');
+    const [, failed, landed] = await queued(h, first, [bad, b]);
+    expect(failed).toMatchObject({ status: 'check_failed' });
+    // It applies to the branch, and what it did not apply to never landed.
+    expect(landed).toMatchObject({ status: 'landed', commits: 1 });
+    const [last, before] = await h.trains(2);
+    expect(before).toMatchObject({ submissions: [{ member: 'bad', outcome: 'check_failed' }, { member: 'b', outcome: 'next' }] });
+    expect(last).toMatchObject({ submissions: [{ member: 'b', outcome: 'landed' }] });
+    expect(await git(h.repo, 'show', `${await h.head()}:shared.txt`)).toBe('B');
   }, 60_000);
 
   it('prechecks each submission in its own worktree before it may board', async () => {

@@ -1735,13 +1735,16 @@ export class WorkflowWorkspaces {
     const at = (commit: string) => this.park(ws, path, commit, signal);
     const identity = await this.identity(path, signal);
     const { stack, held } = run, heads = [start], again = new Set<Candidate>();
+    // What applies to the branch and not on top of the submissions before it, with how many of them it stood on.
+    const clashed = new Map<Candidate, { below: number; detail: string }>();
     run.base = expected; run.checked = workflowDigest(landing.commands);
     for (const candidate of batch) {
       // Withdrawn since the train took it from the queue.
       if (candidate.settled) continue;
       if (candidate.ctx.signal.aborted) { candidate.reject(candidate.ctx.signal.reason); continue; }
       const head = heads.at(-1)!;
-      let stacked = await this.graft(path, head, candidate, identity, signal);
+      const grafted = await this.graft(path, head, candidate, identity, signal);
+      let stacked = grafted;
       if (!stacked) {
         // Not a plain line of commits: the worktree picks them one by one.
         await at(head);
@@ -1751,8 +1754,13 @@ export class WorkflowWorkspaces {
       // Withdrawn while its commits were being stacked: they stay out of what is checked.
       if (candidate.settled) continue;
       if (!('head' in stacked)) {
-        if (head === start) candidate.resolve(told({ status: 'conflict', targetRef, targetCommit: start, detail: stacked.conflict }));
-        else again.add(candidate);
+        // What does not apply to the branch itself is the submission's own conflict wherever it stands in the batch:
+        // on the next train it would hear the same, after another wait and in the place of a submission that can land.
+        const own = head === start ? stacked : grafted ? await this.graft(path, start, candidate, identity, signal) : undefined;
+        if (candidate.settled) continue;
+        if (own && !('head' in own)) candidate.resolve(told({ status: 'conflict', targetRef, targetCommit: start, detail: own.conflict }));
+        // Which of the submissions before it land says whose conflict this is (below).
+        else clashed.set(candidate, { below: stack.length, detail: stacked.conflict });
       }
       // A branch that does not exist yet is made by the train that lands on it, whatever it carries.
       else if (stacked.head !== head || expected === null && !stack.length) { stack.push(candidate); heads.push(stacked.head); }
@@ -1811,6 +1819,13 @@ export class WorkflowWorkspaces {
     for (const candidate of stack.slice(0, good)) candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: candidate.commits }));
     if (failure) stack[bad - 1]!.resolve(told({ status: 'check_failed', targetRef, targetCommit: head, headCommit: heads[bad]!, ...failure }));
     for (const candidate of stack.slice(bad)) again.add(candidate);
+    // What it did not apply to has landed, so it is the branch it clashes with; or it has not, and the next train
+    // stacks it anew, without the submission that was turned back.
+    for (const [candidate, { below, detail }] of clashed) {
+      if (candidate.settled) continue;
+      if (below <= good) candidate.resolve(told({ status: 'conflict', targetRef, targetCommit: heads[below]!, detail }));
+      else again.add(candidate);
+    }
     // What it stood on has landed, and with that all it brought; or it has not, and the next train stacks it anew.
     for (const [candidate, below] of held) {
       if (candidate.settled) continue;
