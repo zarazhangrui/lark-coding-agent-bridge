@@ -46,41 +46,64 @@ fn milliseconds(since: Instant) -> f64 {
 }
 
 /// Opens every workspace kept below the state directory, and finishes what a stopped daemon left half done.
+///
+/// They are opened a few at a time: each reads its upper tree from the state directory, and hundreds of them
+/// one after another is the minutes a restart used to take. What waits on the control socket waits for all.
 pub fn open_all(shared: &Arc<Shared>) -> io::Result<()> {
     let root = shared.state.join("ws");
     make_dir(&root, true)?;
     let _ = fs::remove_dir_all(shared.state.join("trash"));
-    let mut pending = Vec::new();
+    let mut dirs = Vec::new();
     for entry in fs::read_dir(&root)? {
         let dir = entry?.path();
         if !dir.join("meta.json").exists() {
             log::warn!("{} is not a workspace: no meta.json", dir.display());
             continue;
         }
-        let slot = {
-            let mut table = shared.table.write().unwrap();
-            table.slots += 1;
-            table.slots
-        };
-        let started = Instant::now();
-        match Workspace::open(dir.clone(), slot, &shared.store, &shared.paths) {
-            Ok((workspace, unfinished)) => {
-                let workspace = Arc::new(workspace);
-                let (files, dirs, deleted) = workspace.view.read().unwrap().counts();
-                log::info!(
-                    "opened {}: {files} files, {dirs} directories, {deleted} deletions, {:.1} ms",
-                    workspace.name,
-                    milliseconds(started)
-                );
-                let mut table = shared.table.write().unwrap();
-                table.by_name.insert(workspace.name.clone(), slot);
-                table.by_slot.insert(slot, workspace.clone());
-                pending.extend(unfinished.map(|request| (workspace, request)));
-            }
-            Err(error) => log::error!("{} is left closed: {error}", dir.display()),
-        }
+        dirs.push(dir);
     }
-    for (workspace, request) in pending {
+    let started = Instant::now();
+    let count = dirs.len();
+    let queue = Mutex::new(dirs);
+    let pending = Mutex::new(Vec::new());
+    let workers = shared.threads.min(count.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let dir = match queue.lock().unwrap().pop() {
+                    Some(dir) => dir,
+                    None => break,
+                };
+                let slot = {
+                    let mut table = shared.table.write().unwrap();
+                    table.slots += 1;
+                    table.slots
+                };
+                let began = Instant::now();
+                match Workspace::open(dir.clone(), slot, &shared.store, &shared.paths) {
+                    Ok((workspace, unfinished)) => {
+                        let workspace = Arc::new(workspace);
+                        let (files, dirs, deleted) = workspace.view.read().unwrap().counts();
+                        log::info!(
+                            "opened {}: {files} files, {dirs} directories, {deleted} deletions, {:.1} ms",
+                            workspace.name,
+                            milliseconds(began)
+                        );
+                        let mut table = shared.table.write().unwrap();
+                        table.by_name.insert(workspace.name.clone(), slot);
+                        table.by_slot.insert(slot, workspace.clone());
+                        pending
+                            .lock()
+                            .unwrap()
+                            .extend(unfinished.map(|request| (workspace, request)));
+                    }
+                    Err(error) => log::error!("{} is left closed: {error}", dir.display()),
+                }
+            });
+        }
+    });
+    log::info!("opened {count} workspaces in {:.1} ms", milliseconds(started));
+    for (workspace, request) in pending.into_inner().unwrap() {
         let mode = request
             .get("mode")
             .and_then(Value::as_str)
@@ -472,7 +495,13 @@ pub fn walk(root: &Path, threads: usize) -> u64 {
 }
 
 fn handle(shared: &Arc<Shared>, request: &Value) -> io::Result<Value> {
-    match text(request, "op")? {
+    let op = text(request, "op")?;
+    // The socket is made before the workspaces are opened: what asks about them waits for them. Stopping does
+    // not wait, so a daemon that is opening hundreds of them can still be told to end.
+    if op != "shutdown" {
+        shared.wait_loaded();
+    }
+    match op {
         "create" => create(shared, request),
         "set_base" => set_base(shared, request),
         "remove" => remove(shared, request),

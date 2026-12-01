@@ -14,11 +14,12 @@ mod workspace;
 use fuser::{Config, MountOption, Session};
 use serde_json::{json, Value};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use std::{env, io};
 
@@ -38,6 +39,9 @@ operations:
 A commit is given by its full id.";
 
 struct Logger;
+
+/// What stops a daemon that has a mount: it is known once the mount is, and until then stopping is leaving.
+type MountedStop = Arc<dyn Fn() + Send + Sync>;
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -159,6 +163,45 @@ fn served(mountpoint: &Path) -> bool {
     unsafe { libc::statfs(path.as_ptr(), space.as_mut_ptr()) == 0 }
 }
 
+/// Takes the lock a mount's starting daemon holds, and keeps it for the life of the process. A daemon that
+/// finds it taken does not open the workspaces a second time: it waits for the holder to listen and leaves.
+/// Without this, a restart with hundreds of workspaces turns every caller that found no socket into another
+/// daemon doing the same long work, and they all find no socket until the first one is done.
+fn lock_start(control: &Path) -> io::Result<std::fs::File> {
+    let path = control.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    // SAFETY: the descriptor is open and flock only sets a lock on the open file.
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if taken == 0 {
+        return Ok(file);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+        return Err(error);
+    }
+    // Two minutes, as the bridge gives a daemon to start: the holder makes the socket long before it opens
+    // the workspaces, so the wait is short, and it is this process's callers that see that daemon.
+    for _ in 0..2_400 {
+        if std::os::unix::net::UnixStream::connect(control).is_ok() {
+            fail(format!(
+                "another daemon serves {} (it holds {})",
+                control.display(),
+                path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fail(format!(
+        "another daemon has been starting too long for {}",
+        control.display()
+    ));
+}
+
 fn mount(args: &[String]) -> io::Result<()> {
     let (values, others) = arguments(args, &["--repo", "--state", "--control", "--threads"]);
     let [repo, state, control, threads] = &values[..] else {
@@ -195,6 +238,9 @@ fn mount(args: &[String]) -> io::Result<()> {
     if std::os::unix::net::UnixStream::connect(&control).is_ok() {
         fail(format!("a daemon already listens at {}", control.display()));
     }
+    // Held for the life of the daemon: another that finds it taken waits for this one instead of opening every
+    // workspace too. The socket alone cannot say "someone is starting" until it is made, and that is too late.
+    let _starting = lock_start(&control)?;
     // A daemon that was killed leaves its mount behind, answering nothing. The kernel may still answer from
     // what it kept, so the mount is looked for in the table of mounts and not by asking it.
     let mountpoint = PathBuf::from(mountpoint);
@@ -233,6 +279,7 @@ fn mount(args: &[String]) -> io::Result<()> {
         gid: unsafe { libc::getgid() },
         threads,
         table: RwLock::default(),
+        loaded: (Mutex::new(false), Condvar::new()),
         notifier: OnceLock::new(),
         files: fs::Files::default(),
         paths: Arc::default(),
@@ -246,6 +293,41 @@ fn mount(args: &[String]) -> io::Result<()> {
             .map_or(0, |since| since.as_secs()),
         Ordering::Relaxed,
     );
+    // The socket is made before the mount and before the workspaces are opened: a caller that connects knows
+    // this is the daemon serving the mount, and its requests wait until the workspaces are there. Opening them
+    // first kept the socket away for as long as the workspaces took, which for hundreds of them is minutes,
+    // and every caller that found no socket started another daemon that did the same work.
+    let _ = std::fs::remove_file(&control);
+    // Whoever can connect can remove every workspace: the socket is its owner's alone.
+    // SAFETY: the calls only set a number of the process.
+    unsafe { libc::umask(0o177) };
+    let listener = UnixListener::bind(&control);
+    unsafe { libc::umask(0) };
+    let listener = listener?;
+    // The stop that takes the mount with it is known once the mount is; before that, stopping is leaving.
+    let mounted_stop: Arc<Mutex<Option<MountedStop>>> = Arc::new(Mutex::new(None));
+    let stop: Arc<dyn Fn() + Send + Sync> = {
+        let mounted_stop = mounted_stop.clone();
+        Arc::new(move || match mounted_stop.lock().unwrap().clone() {
+            Some(stop) => stop(),
+            None => {
+                log::info!("stopping before the mount is made");
+                exit(0)
+            }
+        })
+    };
+    {
+        let (shared, stop) = (shared.clone(), stop.clone());
+        std::thread::spawn(move || control::serve(shared, listener, stop));
+    }
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: the set was filled above and the number is written before the call returns.
+        unsafe { libc::sigwait(&signals, &mut signal) };
+        log::info!("signal {signal}");
+        stop();
+    });
+    log::info!("listening at {}: opening the workspaces", control.display());
     control::open_all(&shared)?;
 
     let mut config = Config::default();
@@ -258,17 +340,8 @@ fn mount(args: &[String]) -> io::Result<()> {
     config.clone_fd = true;
     let mut session = Session::new(fs::Mount(shared.clone()), &mountpoint, &config)?;
     let _ = shared.notifier.set(session.notifier());
-    // The socket appears once the mount is there: a caller that can connect can use the workspaces.
-    let _ = std::fs::remove_file(&control);
-    // Whoever can connect can remove every workspace: the socket is its owner's alone. No request is served
-    // yet, so the mask can be set for the moment the socket is made.
-    // SAFETY: the calls only set a number of the process.
-    unsafe { libc::umask(0o177) };
-    let listener = UnixListener::bind(&control);
-    unsafe { libc::umask(0) };
-    let listener = listener?;
     let unmounter = Mutex::new(session.unmount_callable());
-    let stop: Arc<dyn Fn() + Send + Sync> = {
+    *mounted_stop.lock().unwrap() = Some({
         let (mountpoint, control) = (mountpoint.clone(), control.clone());
         Arc::new(move || {
             log::info!("unmounting {}", mountpoint.display());
@@ -284,18 +357,9 @@ fn mount(args: &[String]) -> io::Result<()> {
                 exit(0)
             });
         })
-    };
-    {
-        let (shared, stop) = (shared.clone(), stop.clone());
-        std::thread::spawn(move || control::serve(shared, listener, stop));
-    }
-    std::thread::spawn(move || {
-        let mut signal = 0;
-        // SAFETY: the set was filled above and the number is written before the call returns.
-        unsafe { libc::sigwait(&signals, &mut signal) };
-        log::info!("signal {signal}");
-        stop();
     });
+    // The workspaces are open and the mount is there: requests that waited answer from now on.
+    shared.mark_loaded();
     log::info!(
         "serving {repo} at {} with {threads} threads, {} workspaces",
         mountpoint.display(),

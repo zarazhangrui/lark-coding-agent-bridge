@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
@@ -17,8 +18,11 @@ type Answer = { ok?: boolean; error?: string; unfinished?: boolean; workspaces?:
 
 /** The daemon answers a creation in well under a second; giving up thousands of files on a network filesystem takes longer. */
 const REQUEST_TIMEOUT_MS = 600_000;
-/** A daemon that is starting opens every workspace it finds before it listens. */
+/** A daemon listens at once and opens the workspaces it finds behind the socket: one this long in coming is not starting. */
 const START_TIMEOUT_MS = 120_000;
+/** How long a daemon that did not listen is given to end by itself, and then to be sure it did. */
+const END_GRACE_MS = 5_000;
+const END_KILL_MS = 2_000;
 const STOP_TIMEOUT_MS = 30_000;
 /** How often the daemons are looked at: one that died leaves the members in its workspaces with every file unreadable. */
 const WATCH_MS = 15_000;
@@ -75,6 +79,35 @@ function listening(control: string): Promise<boolean> {
     socket.once('connect', () => settle(true));
     socket.once('error', () => settle(false));
   });
+}
+/** Ends a daemon this process started that did not come up: asked to stop, then killed, and answered once it is gone. */
+async function endDaemon(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const gone = new Promise<void>(done => child.once('exit', () => done()));
+  child.kill('SIGTERM');
+  if (await Promise.race([gone.then(() => true), pause(END_GRACE_MS).then(() => false)])) return;
+  child.kill('SIGKILL');
+  await Promise.race([gone, pause(END_KILL_MS)]);
+}
+/**
+ * Waits for a daemon to listen at `control`. One that does not come up is ended here: left running, it would keep
+ * opening every workspace while a later attempt started a second daemon beside it, and that one would find no socket
+ * yet and repeat it, so that a restart with hundreds of workspaces never finished.
+ */
+export async function waitForDaemon(child: ChildProcess, control: string, logPath: string, mount: string, timeoutMs = START_TIMEOUT_MS): Promise<void> {
+  let ended: string | undefined;
+  let exited = false;
+  child.once('error', error => { ended ??= error.message; });
+  child.once('exit', (code, killedBy) => { exited = true; ended ??= killedBy ? `killed by ${killedBy}` : `exit code ${code}`; });
+  for (const until = Date.now() + timeoutMs; Date.now() < until; await pause(50)) {
+    if (await listening(control)) return;
+    if (ended !== undefined) break;
+  }
+  // What it said before it was ended: ending it sets `ended` to the signal this process sent.
+  const why = ended ?? 'it did not start listening';
+  if (!exited) await endDaemon(child);
+  const said = (await readFile(logPath, 'utf8').catch(() => '')).trim().split('\n').slice(-6).join('\n').slice(-1200);
+  throw new Error(`wsfs could not serve ${mount} (${why}): ${said || 'it logged nothing'}. It needs fusermount3 (package fuse3) on PATH.`);
 }
 /** What the daemon is given of this process's environment: it reads Git's configuration and runs fusermount3, and needs no secret. */
 const daemonEnv = (): NodeJS.ProcessEnv => ({ ...Object.fromEntries(['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME']
@@ -216,22 +249,15 @@ export class WsfsMounts {
     // What a daemon that died left mounted there answers nothing, not even that it is a directory; the next one replaces it.
     await mkdir(place.mount, { mode: 0o700 }).catch(() => undefined);
     const log = openSync(place.log, 'a', 0o600);
-    let ended: string | undefined;
+    let child: ChildProcess;
     try {
       // Detached, with nothing of this process's to hold on to: the daemon serves members that outlive this service.
-      const child = this.processes.spawn(command(), ['mount', '--repo', commonDir, '--state', place.state, '--control', place.control, place.mount],
+      child = this.processes.spawn(command(), ['mount', '--repo', commonDir, '--state', place.state, '--control', place.control, place.mount],
         { cwd: '/', env: daemonEnv(), detached: true, shell: false, windowsHide: true, stdio: ['ignore', log, log] });
-      child.once('error', error => { ended ??= error.message; });
-      child.once('exit', (code, killedBy) => { ended ??= killedBy ? `killed by ${killedBy}` : `exit code ${code}`; });
       child.unref();
     } finally { closeSync(log); }
-    // The daemon listens once it has mounted and opened the workspaces it found.
-    for (const until = Date.now() + START_TIMEOUT_MS; Date.now() < until; await pause(50)) {
-      if (await listening(place.control)) return;
-      if (ended !== undefined) break;
-    }
-    const said = (await readFile(place.log, 'utf8').catch(() => '')).trim().split('\n').slice(-6).join('\n').slice(-1200);
-    throw new Error(`wsfs could not serve ${place.mount} (${ended ?? 'it did not start listening'}): ${said || 'it logged nothing'}. It needs fusermount3 (package fuse3) on PATH.`);
+    // The daemon listens as soon as it has the socket, and opens the workspaces it found behind it.
+    await waitForDaemon(child, place.control, place.log, place.mount);
   }
   private async call(place: Place, body: Record<string, unknown>, signal?: AbortSignal): Promise<Answer> {
     const answer = await request(place.control, body, signal);

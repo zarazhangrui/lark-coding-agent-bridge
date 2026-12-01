@@ -150,6 +150,9 @@ pub struct Shared {
     pub gid: u32,
     pub threads: usize,
     pub table: RwLock<Table>,
+    /// Whether the workspaces kept below the state directory are open and the mount is there. The socket is
+    /// made before them, so a request that arrives while they open waits here instead of finding none.
+    pub loaded: (Mutex<bool>, std::sync::Condvar),
     pub notifier: OnceLock<Notifier>,
     pub files: Files,
     pub paths: Arc<crate::workspace::Paths>,
@@ -173,6 +176,23 @@ pub enum Count {
 }
 
 impl Shared {
+    /// Waits until the workspaces and the mount are there. A request sent to the socket while they open waits
+    /// here, so that what it is answered from is the state the daemon will have, not half of it.
+    pub fn wait_loaded(&self) {
+        let (loaded, wake) = &self.loaded;
+        let mut loaded = loaded.lock().unwrap();
+        while !*loaded {
+            loaded = wake.wait(loaded).unwrap();
+        }
+    }
+
+    /// Opens the requests that waited while the workspaces opened.
+    pub fn mark_loaded(&self) {
+        let (loaded, wake) = &self.loaded;
+        *loaded.lock().unwrap() = true;
+        wake.notify_all();
+    }
+
     /// Writes the index of the tree `root` into the Git directory `git_dir`, with the files of `times` at
     /// the times the workspace reports for them. Answers the number of entries.
     pub fn write_index(&self, git_dir: &Path, root: &gix::ObjectId, times: &HashMap<u64, u64>) -> io::Result<u32> {
