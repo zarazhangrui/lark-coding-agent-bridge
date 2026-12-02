@@ -652,11 +652,12 @@ export function closeWorkQueue(state: WorkflowView, now: number, name = 'default
 export function availableWork(state: WorkflowView, name?: string): ItemView[] {
   const items = state.workQueue?.items ?? [];
   const occupied = new Set(items.filter(item => item.status === 'claimed').flatMap(item => item.resources));
-  const available: ItemView[] = [];
+  const available: ItemView[] = [], find = itemsByKey(state);
   for (const item of [...items].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))) {
     if (name !== undefined && (item.queue ?? 'default') !== name) continue;
-    if (item.dependsOn?.some(key => workItemByKey(state, key)?.status !== 'completed')) continue;
-    if (item.status !== 'pending' || item.gate || item.hold || (item.failures ?? 0) >= item.maxAttempts || item.resources.some(key => occupied.has(key))) continue;
+    // What the item says of itself first: only one that could be handed out has its prerequisites looked up.
+    if (item.status !== 'pending' || item.gate || item.hold || (item.failures ?? 0) >= item.maxAttempts) continue;
+    if (item.dependsOn?.some(key => find(key)?.status !== 'completed') || item.resources.some(key => occupied.has(key))) continue;
     available.push(item);
     for (const key of item.resources) occupied.add(key);
   }

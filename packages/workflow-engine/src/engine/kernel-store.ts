@@ -23,6 +23,8 @@ const WAL_SIZE_LIMIT = 64 * 1024 * 1024;
  */
 const PAGE_CACHE_KIB = 256 * 1024;
 const TEXT_CACHE_CHARS = 16_000_000;
+/** Characters of archived records kept as read; see `WorkflowStore.archived`. */
+const RECORD_CACHE_CHARS = 16_000_000;
 const DEFAULT_RETENTION_DAYS = 30;
 const MAINTENANCE_BATCH = 32;
 
@@ -140,6 +142,8 @@ export function readText(state: WorkflowView, ref: { digest: string }): string {
 }
 
 /** The workflow's archive, or undefined while nothing of it has been archived. */
+const archivedName = (workflowId: string, kind: RecordKind, column: 'id' | 'key', value: string) => [workflowId, kind, column, value].join('\0');
+
 export function archiveOf(state: WorkflowView): WorkflowArchive | undefined {
   return state.archived ? owner(state).store.archive(state.workflowId) : undefined;
 }
@@ -239,6 +243,10 @@ export class WorkflowStore {  readonly db: Database.Database;
   private readonly cold = new Set<string>();
   private readonly texts = new Map<string, string>();
   private textChars = 0;
+  /** Archived records as read by ID or by key, `null` for one the archive does not have; see `archived`. */
+  private readonly records = new Map<string, string | null>();
+  private recordChars = 0;
+  private recordReads?: Record<'id' | 'key', Database.Statement>;
   private tx?: Transaction;
   private readonly verify = process.env.WORKFLOW_ENGINE_VERIFY === '1';
   private readonly snapshotEvery: number;
@@ -531,9 +539,8 @@ export class WorkflowStore {  readonly db: Database.Database;
       record: (kind, by) => {
         const found = last(staged()?.records, row => row.workflowId === workflowId && row.kind === kind && ('id' in by ? row.id === by.id : row.key === by.key));
         if (found) return JSON.parse(found.data);
-        const row = this.db.prepare(`SELECT data FROM wf_archive WHERE workflow_id = ? AND kind = ? AND ${'id' in by ? 'id' : 'key'} = ? ORDER BY rowid DESC LIMIT 1`)
-          .get(workflowId, kind, 'id' in by ? by.id : by.key) as { data: string } | undefined;
-        return row && JSON.parse(row.data);
+        const data = 'id' in by ? this.archived(workflowId, kind, 'id', by.id) : this.archived(workflowId, kind, 'key', by.key);
+        return data === undefined ? undefined : JSON.parse(data);
       },
       range: (kind, { after, upTo, limit, desc }) => {
         const open = latest(kind);
@@ -551,6 +558,41 @@ export class WorkflowStore {  readonly db: Database.Database;
         return [...pending, ...rows].slice(0, limit).map(row => JSON.parse(row.data));
       },
     };
+  }
+
+  /**
+   * One archived record as stored, by ID or by key. Passes over the state ask for the same finished entries again and
+   * again (every look for work to hand out asks for the prerequisites that are done), and a read of its own takes and
+   * releases a lock on the store's files, a round trip each on a network file system. So what was read is kept, and
+   * that the archive has no such record too, until the commit that writes that record (see `forgetArchived`). Not
+   * for a read-only store: its archive is written by another process.
+   */
+  private archived(workflowId: string, kind: RecordKind, column: 'id' | 'key', value: string): string | undefined {
+    const name = archivedName(workflowId, kind, column, value);
+    const kept = this.options.readonly ? undefined : this.records.get(name);
+    if (kept !== undefined) return kept ?? undefined;
+    const read = (this.recordReads ??= {
+      id: this.db.prepare('SELECT data FROM wf_archive WHERE workflow_id = ? AND kind = ? AND id = ? ORDER BY rowid DESC LIMIT 1'),
+      key: this.db.prepare('SELECT data FROM wf_archive WHERE workflow_id = ? AND kind = ? AND key = ? ORDER BY rowid DESC LIMIT 1'),
+    })[column];
+    const data = (read.get(workflowId, kind, value) as { data: string } | undefined)?.data;
+    if (this.options.readonly) return data;
+    this.records.set(name, data ?? null);
+    this.recordChars += name.length + (data?.length ?? 0);
+    for (const [oldest, old] of this.records) {
+      if (this.recordChars <= RECORD_CACHE_CHARS || oldest === name) break;
+      this.records.delete(oldest); this.recordChars -= oldest.length + (old?.length ?? 0);
+    }
+    return data;
+  }
+
+  /** Drops what was kept about archived records: one entry's, by its ID and its key, or everything's. */
+  private forgetArchived(row?: { workflowId: string; kind: RecordKind; id: string; key?: string }): void {
+    if (!row) { this.records.clear(); this.recordChars = 0; return; }
+    for (const name of [archivedName(row.workflowId, row.kind, 'id', row.id), ...(row.key === undefined ? [] : [archivedName(row.workflowId, row.kind, 'key', row.key)])]) {
+      const old = this.records.get(name);
+      if (old !== undefined && this.records.delete(name)) this.recordChars -= name.length + (old?.length ?? 0);
+    }
   }
 
   /**
@@ -785,6 +827,7 @@ export class WorkflowStore {  readonly db: Database.Database;
         for (const row of archive.records) {
           if (row.amend) amend.run(row.data, row.workflowId, row.kind, row.id);
           else record.run(row.workflowId, row.kind, row.id, row.key ?? null, row.num ?? null, row.data);
+          this.forgetArchived(row);
         }
       }
       const catalog = this.db.prepare(`INSERT INTO wf_catalog(id, scope, root_id, parent_id, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -1036,6 +1079,7 @@ export class WorkflowStore {  readonly db: Database.Database;
       if (!(error instanceof WorkflowJournalError)) throw error;
       // Repairing an unreadable journal means replacing exactly that journal: drop what this build cannot replay
       // before the replacement is appended, or the next load would fail on the same old event.
+      this.forgetArchived();
       for (const table of ['wf_events', 'wf_snapshots', 'wf_leases', 'wf_archived_tasks', 'wf_archived_artifacts', 'wf_archived_calls', 'wf_archive', 'wf_text_refs']) {
         this.db.prepare(`DELETE FROM ${table} WHERE workflow_id = ?`).run(state.workflowId);
       }
@@ -1177,6 +1221,7 @@ export class WorkflowStore {  readonly db: Database.Database;
       const tree = members.all(root.id) as Array<{ id: string; status: string }>;
       if (tree.some(member => !TERMINAL.has(member.status))) continue;
       const ids = tree.map(member => member.id);
+      this.forgetArchived();
       this.db.transaction(() => {
         for (const id of ids) {
           for (const table of ['wf_events', 'wf_snapshots', 'wf_leases', 'wf_archived_tasks', 'wf_archived_artifacts', 'wf_archived_calls', 'wf_archive', 'wf_text_refs']) {

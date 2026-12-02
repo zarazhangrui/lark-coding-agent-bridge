@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { emit, putText, readText, readWorkflowStates, replaceWorkflowState, WorkflowStore, type WorkflowStoreOptions } from '../src/engine/kernel-store';
 import { SCRIPT_DEFINITION } from '../src/engine/script-contract';
+import { availableWork } from '../src/engine/work-queue';
 import type { BoardPost, StoredTask, WorkClaim, WorkflowData, WorkflowView, WorkflowWorkItem } from '../src/engine/types';
 
 const cleanup: Array<() => unknown> = [];
@@ -458,6 +459,110 @@ describe('page cache', () => {
     // Negative: a size in KiB rather than a number of pages.
     expect(usual).toBeLessThan(0);
     expect(store.db.pragma('cache_size', { simple: true })).toBeLessThanOrEqual(usual * 8);
+  });
+});
+
+describe('archived records read by ID or key', () => {
+  const item = (key: string, status: WorkflowWorkItem['status'] = 'completed', more: Partial<WorkflowWorkItem> = {}): WorkflowWorkItem => ({ id: 'id-' + key, key, digest: 'd',
+    title: 'item ' + key, input: null, resources: [], maxAttempts: 3, generation: 0, status, progress: { version: 0, state: null }, createdAt: 1, updatedAt: 1, ...more });
+  /** Counts the reads the store makes of single archived records. */
+  function counting(store: WorkflowStore): () => number {
+    const prepare = store.db.prepare.bind(store.db); let reads = 0;
+    vi.spyOn(store.db, 'prepare').mockImplementation(((sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.startsWith('SELECT data FROM wf_archive')) return statement;
+      const get = statement.get.bind(statement);
+      statement.get = ((...values: unknown[]) => { reads++; return get(...values); }) as typeof statement.get;
+      return statement;
+    }) as typeof store.db.prepare);
+    return () => reads;
+  }
+  function queue(store: WorkflowStore, keys: string[]): WorkflowView {
+    const state = start(store, 'queue');
+    store.transact(() => {
+      emit(state, { type: 'work_queue_opened', name: 'default' });
+      for (const key of keys) emit(state, { type: 'work_enqueued', item: item(key) });
+    });
+    return state;
+  }
+
+  it('reads a record once, and again only after the archive was written for it', async () => {
+    const store = open(await file()), reads = counting(store), state = queue(store, ['a', 'b']);
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-a'] }));
+    const archive = store.archive('queue');
+    for (let pass = 0; pass < 5; pass++) {
+      expect(archive.record('workItem', { key: 'a' })).toMatchObject({ id: 'id-a', status: 'completed' });
+      expect(archive.record('workItem', { id: 'id-a' })).toMatchObject({ key: 'a' });
+      // That the archive has no such record is kept the same way.
+      expect(archive.record('workItem', { key: 'b' })).toBeUndefined();
+    }
+    expect(reads()).toBe(3);
+    // Each read hands out a record of its own: a caller that changes one changes nothing for the next.
+    (archive.record('workItem', { key: 'a' }) as WorkflowWorkItem).status = 'failed';
+    expect(archive.record('workItem', { key: 'a' })).toMatchObject({ status: 'completed' });
+    // The record that was missing arrives: staged, it is read from the transaction, and stored, from the archive again.
+    store.transact(() => {
+      emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-b'] });
+      expect(archive.record('workItem', { key: 'b' })).toMatchObject({ id: 'id-b' });
+    });
+    expect(archive.record('workItem', { key: 'b' })).toMatchObject({ id: 'id-b' });
+    expect(archive.record('workItem', { key: 'b' })).toMatchObject({ id: 'id-b' });
+    expect(reads()).toBe(4);
+    expect(archive.record('workItem', { key: 'a' })).toMatchObject({ id: 'id-a' });
+    expect(reads()).toBe(4);
+  });
+
+  it('looks up the prerequisites of the items that could be handed out, and each of them once', async () => {
+    const store = open(await file()), reads = counting(store), state = queue(store, ['done']);
+    store.transact(() => {
+      emit(state, { type: 'work_enqueued', item: item('free', 'pending', { dependsOn: ['done'] }) });
+      emit(state, { type: 'work_enqueued', item: item('taken', 'claimed', { dependsOn: ['done'] }) });
+      emit(state, { type: 'work_enqueued', item: item('spent', 'pending', { dependsOn: ['done'], failures: 3 }) });
+      emit(state, { type: 'work_enqueued', item: item('waiting', 'pending', { dependsOn: ['free'] }) });
+      emit(state, { type: 'work_enqueued', item: item('lost', 'pending', { dependsOn: ['never-made'] }) });
+      emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-done'] });
+    });
+    for (let pass = 0; pass < 4; pass++) expect(availableWork(state).map(found => found.key)).toEqual(['free']);
+    // `done` and `never-made`: the archive is asked about each once, however many items and passes name them.
+    expect(reads()).toBe(2);
+  });
+
+  it('reads an amended post again', async () => {
+    const store = open(await file()), reads = counting(store), state = start(store, 'board');
+    const post = (seq: number): BoardPost => ({ seq, id: 'post-' + seq, author: 'main', to: [], text: 'finding ' + seq, createdAt: seq });
+    store.transact(() => { for (const seq of [1, 2]) emit(state, { type: 'board_posted', post: post(seq), deliveries: [] }); });
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'post', ids: ['1'] }));
+    const archive = store.archive('board');
+    expect(archive.record('post', { id: '1' })).toEqual(post(1));
+    expect(archive.record('post', { id: '1' })).toEqual(post(1));
+    const resolved = { at: 9, note: 'settled' };
+    // The amendment itself reads the entry it rewrites; that read is answered from what was kept.
+    store.transact(() => emit(state, { type: 'board_post_resolved', seq: 1, postId: 'post-1', topic: 'general', resolved }));
+    expect(reads()).toBe(1);
+    expect(archive.record('post', { id: '1' })).toEqual({ ...post(1), resolved });
+    expect(archive.record('post', { id: '1' })).toEqual({ ...post(1), resolved });
+    expect(reads()).toBe(2);
+  });
+
+  it('keeps nothing in a store that only reads: another process writes its archive', async () => {
+    const path = await file(), store = open(path), state = queue(store, ['a', 'b']);
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-a'] }));
+    const reader = open(path, { readonly: true });
+    expect(reader.archive('queue').record('workItem', { key: 'b' })).toBeUndefined();
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-b'] }));
+    expect(reader.archive('queue').record('workItem', { key: 'b' })).toMatchObject({ id: 'id-b' });
+  });
+
+  it('bounds what it keeps by size, oldest first', async () => {
+    const store = open(await file()), reads = counting(store), state = queue(store, ['a']);
+    store.transact(() => emit(state, { type: 'records_archived', kind: 'workItem', ids: ['id-a'] }));
+    const archive = store.archive('queue'), long = 'k'.repeat(1_000_000);
+    expect(archive.record('workItem', { key: 'a' })).toBeDefined();
+    // Sixteen names of a million characters each, none of them in the archive, push the first record out.
+    for (let n = 0; n < 16; n++) expect(archive.record('workItem', { key: long + n })).toBeUndefined();
+    expect(reads()).toBe(17);
+    expect(archive.record('workItem', { key: 'a' })).toBeDefined();
+    expect(reads()).toBe(18);
   });
 });
 
