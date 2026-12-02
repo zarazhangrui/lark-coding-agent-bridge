@@ -219,6 +219,8 @@ export class WorkflowWorkspaces {
   private readonly uses = new Map<string, TrainUse[]>();
   /** What the main agent has yet to hear about each train's branch; it travels with the next reports. */
   private readonly unsaid = new Map<string, string>();
+  /** The `configure` calls that are going on, by what they ask for. */
+  private readonly configuring = new Map<string, Promise<LandingChange>>();
   /** The landing in progress in each worktree and when it began; a repeated submission joins it. */
   private readonly inFlight = new Map<string, Flight>();
   /** Commits whose tree this service already screened for submodules and checkout filters, one check per commit. */
@@ -1650,7 +1652,7 @@ export class WorkflowWorkspaces {
         + (ahead.length ? `，在列车前面还排着 ${ahead.length} 项（${ahead.map(use => named[use]).join('、')}）` : '')
         + (later.length ? `，列车开出一班之后还排着 ${later.length} 项（${later.map(use => named[use]).join('、')}）` : '')
         + '。占用结束后列车自动开出，队列里的提交不会丢。'
-        + '不要再发一次同样的 configure_landing：每次改 checks 或 precheck 的调用都会再排一轮完整的试跑，和列车轮流用工作树，结束调用它的命令也不会取消已经排上的试跑。也不要为此重启 bridge。'
+        + '不要为此重发 configure_landing：同样的调用只会并入正在进行的这一次，内容不同的调用会再排一轮完整的试跑、和列车轮流用工作树；结束调用它的命令也不会取消已经排上的试跑。也不要为此重启 bridge。'
         + 'configure_landing({}) 的 branches[].worktree 给出此刻占用工作树的是什么、占了多久、后面排着什么。';
       const hears = train.queue.find(candidate => candidate.noticed);
       if (hears) hears.noticed!(notice, false); else this.say(key, notice);
@@ -2181,8 +2183,13 @@ export class WorkflowWorkspaces {
    */
   configure(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<LandingChange> {
     if (this.closed) return Promise.reject(new Error('Workspace service is closed'));
-    const pending = this.configureInner(ctx, input); this.pending.add(pending);
-    void pending.finally(() => this.pending.delete(pending)).catch(() => {});
+    // New checks are tried on the branch before they apply, which takes as long as the checks do and goes on when the
+    // caller has given up waiting. A call that asks for the same again joins the one that runs instead of queueing
+    // another try behind it.
+    const same = workflowDigest([ctx.state.workflowId, input]), joined = this.configuring.get(same);
+    if (joined) return joined;
+    const pending = this.configureInner(ctx, input); this.pending.add(pending); this.configuring.set(same, pending);
+    void pending.finally(() => { this.pending.delete(pending); this.configuring.delete(same); }).catch(() => {});
     return pending;
   }
   private async configureInner(ctx: WorkspaceContext, input: Record<string, unknown>): Promise<LandingChange> {

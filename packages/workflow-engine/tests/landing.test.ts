@@ -1474,6 +1474,27 @@ describe('changing the landing while the workflow runs', () => {
     expect(await second).toMatchObject({ status: 'check_failed', commands: [{ code: 4 }] });
   }, 60_000);
 
+  it('tries new checks once when the same change is asked for again while the try runs', async () => {
+    const h = await fixture();
+    await h.configure();
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    expect(await a.land()).toMatchObject({ status: 'landed' });
+    await rm(h.gate, { force: true });
+    // The caller of the first gave up waiting and asks again: the try that runs answers both.
+    const checks = [h.logged('', true)];
+    const asked = h.manager.configure(h.ctx, { checks });
+    await vi.waitFor(async () => expect(await h.runs()).toHaveLength(1), { timeout: 20_000, interval: 20 });
+    const again = h.manager.configure(h.ctx, { checks: [h.logged('', true)] }), other = h.manager.configure(h.ctx, {});
+    expect(again).toBe(asked);
+    expect(other).not.toBe(asked);
+    await writeFile(h.gate, '');
+    expect(await asked).toMatchObject({ changed: true });
+    expect(await h.runs()).toHaveLength(1);
+    // Asked once it has applied, it is no change and tries nothing.
+    expect(await h.manager.configure(h.ctx, { checks })).toMatchObject({ changed: false });
+    expect(await h.runs()).toHaveLength(1);
+  }, 60_000);
+
   it('shows what has the worktree of the train while new checks are tried there, and tells the main agent when submissions wait long for it', async () => {
     const h = await fixture({ stallWaitMs: 300 });
     await h.configure();
@@ -1502,8 +1523,8 @@ describe('changing the landing while the workflow runs', () => {
     expect(live[0]!.waiting.map(rider => rider.key).sort()).toEqual(['item-a', 'item-b']);
     // The dashboard shows it where it would otherwise say only that the queue waits for a train.
     expect(landingPanel(h.state, record).branches[0]!.live).toMatchObject({ worktree: { use: 'new checks', next: ['train'] } });
-    // Asking for the same change again does not join the one in progress: it gets a turn of its own, after the train's next run.
-    const again = h.manager.configure(h.ctx, { checks: [h.logged('', true)] });
+    // Another change does not join the one in progress: it gets a turn of its own, after the train's next run.
+    const again = h.manager.configure(h.ctx, { checks: [h.logged('0', true)] });
     await vi.waitFor(async () => expect((await h.branch()).worktree!.next).toEqual(['train', 'new checks']), { timeout: 20_000, interval: 20 });
     // Once the train has waited far longer than a run of the checks should take, the main agent hears why, once.
     await vi.waitFor(() => expect(notices).toHaveLength(1), { timeout: 20_000, interval: 20 });
@@ -1511,7 +1532,7 @@ describe('changing the landing while the workflow runs', () => {
     expect(notices[0]!.notice).toContain('没有开出');
     expect(notices[0]!.notice).toContain('队列里有 2 笔提交');
     expect(notices[0]!.notice).toContain('configure_landing 在分支头上试跑新的检查命令');
-    expect(notices[0]!.notice).toContain('不要再发一次同样的 configure_landing');
+    expect(notices[0]!.notice).toContain('不要为此重发 configure_landing');
     await new Promise(resolve => setTimeout(resolve, 400));
     expect(notices).toHaveLength(1);
     await writeFile(h.gate, '');
