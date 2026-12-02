@@ -16,6 +16,7 @@ import { liveConsole, readUiSidecar, removeUiSidecar, writeUiSidecar } from '../
 import type { UiServerHandle } from '../../ui/types';
 import { Supervisor } from '../../runtime/supervisor';
 import { installProcessErrorGuards } from '../process-error-guards';
+import { watchEventLoopStalls } from '../event-loop-stall';
 import { acquireHostLock } from '../../runtime/host-lock';
 import { stopProcessEntry, type StopProcessEntryResult } from './ps';
 import { cleanupTmpFiles } from '../../runtime/registry';
@@ -86,6 +87,8 @@ export async function runStart(opts: StartOptions): Promise<void> {
     await runDetachedSupervisor(opts);
     return;
   }
+  // From here on this process is the bridge, for as long as it runs.
+  watchEventLoopStalls();
   if (opts.profiles !== undefined) {
     await runSelectedProfiles(opts);
     return;

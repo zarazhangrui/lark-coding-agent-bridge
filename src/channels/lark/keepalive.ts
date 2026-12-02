@@ -12,11 +12,13 @@ import { LarkNetwork, larkFetch } from '../../lark-auth/network';
  *  1. 15s setInterval — independent of SDK's pingInterval (server-pushed,
  *     typically 30-60s). We catch issues earlier and from a different angle.
  *
- *  2. Wake-up detection — if the timer was skipped for > SLEEP_DETECT_MS, the
- *     machine likely slept (laptop lid / hibernate / suspend). Reset counters
- *     and bail out for this tick: don't trust state captured pre-sleep.
+ *  2. Late tick — a tick that comes more than LATE_TICK_MS after the last one
+ *     means nothing ran in between. The tick cannot tell why: the event loop
+ *     was blocked or got no CPU (see `process/event-loop-stall` in the log),
+ *     or the machine was suspended (laptop lid / hibernate). Reset counters
+ *     and bail out for this tick: don't trust state captured before the gap.
  *
- *  3. Timer storm guard — when machine wakes, multiple intervals can fire
+ *  3. Timer storm guard — after such a gap, multiple intervals can fire
  *     back-to-back. If less than TIMER_STORM_GUARD_MS since last tick, skip.
  *
  *  4. HTTP probe — before force-reconnecting, hit the Feishu domain over HTTP.
@@ -29,7 +31,7 @@ import { LarkNetwork, larkFetch } from '../../lark-auth/network';
  */
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
-const SLEEP_DETECT_MS = 30_000;
+const LATE_TICK_MS = 30_000;
 const TIMER_STORM_GUARD_MS = 5_000;
 const HTTP_PROBE_TIMEOUT_MS = 5_000;
 const DEAD_THRESHOLD = 3;
@@ -70,13 +72,13 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
     const now = Date.now();
     const sinceLast = lastTick > 0 ? now - lastTick : 0;
 
-    // (3) Timer storm — multiple intervals firing at once on wake-up.
+    // (3) Timer storm — multiple intervals firing at once after a gap.
     if (sinceLast > 0 && sinceLast < TIMER_STORM_GUARD_MS) {
       return;
     }
-    // (2) Sleep detection — machine likely just woke from sleep.
-    if (sinceLast > SLEEP_DETECT_MS) {
-      log.info('keepalive', 'wake-up', { sleptMs: sinceLast });
+    // (2) Late tick — the loop was blocked or the machine was suspended.
+    if (sinceLast > LATE_TICK_MS) {
+      log.info('keepalive', 'late-tick', { gapMs: sinceLast });
       consecutiveDown = 0;
       networkDownTicks = 0;
       lastTick = now;

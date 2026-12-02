@@ -1,9 +1,11 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startKeepalive } from '../../../../src/channels/lark/keepalive';
+import { log } from '../../../../src/core/logger';
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('Lark keepalive', () => {
@@ -26,6 +28,30 @@ describe('Lark keepalive', () => {
 
     expect(probe).toHaveBeenCalledTimes(3);
     expect(request).not.toHaveBeenCalled();
+    expect(forceReconnect).toHaveBeenCalledTimes(1);
+    keepalive.stop();
+  });
+
+  it('reports a tick that came late as a gap, without naming a cause, and starts counting afresh', async () => {
+    vi.useFakeTimers();
+    const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const probe = vi.fn(async () => true);
+    const forceReconnect = vi.fn(async () => {});
+    const keepalive = startKeepalive({ channel: disconnectedChannel(), domain: 'https://open.feishu.cn', probe, forceReconnect });
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(probe).toHaveBeenCalledTimes(2);
+    // Nothing ran for a minute: the clock moved on and no timer fired.
+    vi.setSystemTime(Date.now() + 60_000);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(info).toHaveBeenCalledWith('keepalive', 'late-tick', { gapMs: 75_000 });
+    expect(probe).toHaveBeenCalledTimes(2);
+    // The two ticks before the gap no longer count towards a forced reconnect.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(forceReconnect).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
     expect(forceReconnect).toHaveBeenCalledTimes(1);
     keepalive.stop();
   });
