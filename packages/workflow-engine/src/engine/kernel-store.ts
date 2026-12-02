@@ -14,6 +14,14 @@ const SNAPSHOT_EVERY = 2000;
 const RETAIN_FINISHED = 64;
 /** Size the WAL file is cut back to once its content has been checkpointed. */
 const WAL_SIZE_LIMIT = 64 * 1024 * 1024;
+/**
+ * Pages the writing connection keeps in memory, in KiB. The library's default is 16 MB, less than one pass over a kind
+ * of archived record in a workflow of some thousand items touches (about ten thousand pages), so every such pass read
+ * them from the file again, on the thread the whole service runs on; a network filesystem that has dropped them
+ * answers that in seconds. This connection is the only one that writes, so what it has read stays valid through its
+ * own commits and through the checkpoints of the connection beside it.
+ */
+const PAGE_CACHE_KIB = 256 * 1024;
 const TEXT_CACHE_CHARS = 16_000_000;
 const DEFAULT_RETENTION_DAYS = 30;
 const MAINTENANCE_BATCH = 32;
@@ -256,6 +264,7 @@ export class WorkflowStore {  readonly db: Database.Database;
       // A WAL file keeps the size of its largest backlog for good. With a limit, the first commit after the log starts
       // over cuts the file back, so one slow checkpoint does not leave hundreds of megabytes behind.
       this.db.pragma(`journal_size_limit = ${WAL_SIZE_LIMIT}`);
+      this.db.pragma(`cache_size = -${PAGE_CACHE_KIB}`);
       // The wf_ tables are new in the event-sourced store. A `workflows` table from earlier versions is left untouched.
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS wf_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, root_id TEXT NOT NULL,

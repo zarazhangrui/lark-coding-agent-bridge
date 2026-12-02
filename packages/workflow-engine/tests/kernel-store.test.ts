@@ -444,6 +444,23 @@ describe('background WAL checkpoints', () => {
   });
 });
 
+describe('page cache', () => {
+  it('keeps far more of the file in memory than the library would, on the connection that writes', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'workflow-page-cache-'));
+    cleanup.push(() => rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+    const path = join(directory, 'state.sqlite');
+    const store = new WorkflowStore(path, Date.now);
+    cleanup.push(() => store.close());
+    // A reader beside it (the dashboard) is another process and keeps the default.
+    const reader = new WorkflowStore(path, Date.now, { readonly: true });
+    cleanup.push(() => reader.close());
+    const usual = reader.db.pragma('cache_size', { simple: true }) as number;
+    // Negative: a size in KiB rather than a number of pages.
+    expect(usual).toBeLessThan(0);
+    expect(store.db.pragma('cache_size', { simple: true })).toBeLessThanOrEqual(usual * 8);
+  });
+});
+
 describe('WAL file size', () => {
   it('cuts the file back after a backlog has been checkpointed', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'workflow-wal-size-'));
