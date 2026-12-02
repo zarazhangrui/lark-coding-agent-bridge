@@ -11,6 +11,7 @@ import type { Readable, Writable } from 'node:stream';
 import { log } from '../../core/logger';
 import { mergeProcessEnv, type SpawnedProcessByStdio } from '../../platform/spawn';
 import type { AgentAuthMode } from '../launch-options';
+import { CLAUDE_SESSION_ENV_KEYS } from '../lark-channel-env';
 import { resolveSystemPrompt, type AgentSystemPrompt } from '../system-prompt';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import {
@@ -604,18 +605,7 @@ const BACKGROUND_TASKS_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' };
 // A bridge started from a Claude Code shell inherits that session's markers.
 // Left in place, every run counts as its child session and registers with its
 // messaging socket. Unset them; profile and per-run env can still set any.
-const PARENT_SESSION_ENV: NodeJS.ProcessEnv = Object.fromEntries([
-  'CLAUDECODE',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_CODE_CHILD_SESSION',
-  'CLAUDE_CODE_SESSION_ATTENDED',
-  'CLAUDE_CODE_MESSAGING_SOCKET',
-  'CLAUDE_CODE_MESSAGING_TOKEN',
-  'CLAUDE_CODE_EXECPATH',
-  'CLAUDE_PID',
-  'CLAUDE_EFFORT',
-].map((key) => [key, undefined]));
+const PARENT_SESSION_ENV: NodeJS.ProcessEnv = Object.fromEntries(CLAUDE_SESSION_ENV_KEYS.map((key) => [key, undefined]));
 const DEFAULT_BACKGROUND_WAIT_MS = 6 * 60 * 60 * 1000;
 // Notification turns start within milliseconds of the drain; this only catches tasks that end without one.
 const DEFAULT_BACKGROUND_DRAIN_GRACE_MS = 5_000;

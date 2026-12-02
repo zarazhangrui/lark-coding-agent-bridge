@@ -63,6 +63,17 @@ env = { HTTPS_PROXY = "http://proxy" }
     expect(env).toEqual({ PATH: '/bin', LARK_CHANNEL_HOME: '/cfg', EXTRA: '1' });
   });
 
+  it('drops what bound the shell that runs `up` to one agent run, also from a bridge that had kept it', () => {
+    // `up` from an agent's shell with no bridge running starts from that shell; later ones start from that bridge.
+    const env = bridgeEnvironment({ configPath: '/cfg/config.toml', env: {} }, {
+      PATH: '/bin', ANTHROPIC_BASE_URL: 'http://gateway',
+      AGENT_WORKFLOW_TOKEN: 'gone', AGENT_WORKFLOW_ENDPOINT: 'http://127.0.0.1:1/workflow', AGENT_WORKFLOW_ENDPOINT_FILE: '/e.json', AGENT_WORKFLOW_CLI: '/cli.js',
+      LARK_CHANNEL_CHAT_ID: 'oc_x', LARK_CHANNEL_CHAT_TYPE: 'group', LARK_CHANNEL_THREAD_ID: 'omt_x',
+      CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 's', CLAUDE_CODE_MESSAGING_TOKEN: 't', CLAUDE_PID: '1',
+    });
+    expect(env).toEqual({ PATH: '/bin', ANTHROPIC_BASE_URL: 'http://gateway', LARK_CHANNEL_HOME: '/cfg' });
+  });
+
   it('selects profiles the way run expects and fingerprints launch settings', () => {
     expect(runArgs('/c.toml', ['a'])).toEqual(['run', '--profile', 'a', '--config', '/c.toml']);
     expect(runArgs('/c.toml', ['a', 'b'])).toEqual(['run', '--profiles', 'a', 'b', '--config', '/c.toml']);

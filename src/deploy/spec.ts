@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { ConfigDocument } from '../config/document';
-import { LARK_CHANNEL_ENV_KEYS } from '../agent/lark-channel-env';
+import { isRunBinding } from '../agent/lark-channel-env';
 
 /** What `up` should be running, resolved from `[deploy]` and its defaults. */
 export interface DeploySpec {
@@ -53,8 +53,7 @@ export function launchFingerprint(spec: Pick<DeploySpec, 'profiles' | 'node' | '
  */
 export function bridgeEnvironment(spec: Pick<DeploySpec, 'env' | 'configPath'>, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(base)) if (value !== undefined) env[key] = value;
-  for (const key of [...LARK_CHANNEL_ENV_KEYS, 'LARK_RUN_STOP_AT']) delete env[key];
+  for (const [key, value] of Object.entries(base)) if (value !== undefined && !isRunBinding(key)) env[key] = value;
   return { ...env, LARK_CHANNEL_HOME: dirname(spec.configPath), ...spec.env };
 }
 

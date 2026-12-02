@@ -15,6 +15,34 @@ export const LARK_CHANNEL_CHAT_ENV_KEYS = [
   'LARK_CHANNEL_THREAD_ID',
 ] as const;
 
+/** Markers of the Claude Code session a process was started from. */
+export const CLAUDE_SESSION_ENV_KEYS = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_PID',
+  'CLAUDE_EFFORT',
+] as const;
+
+const RUN_BINDING_KEYS: ReadonlySet<string> = new Set([
+  ...LARK_CHANNEL_ENV_KEYS, ...LARK_CHANNEL_CHAT_ENV_KEYS, ...CLAUDE_SESSION_ENV_KEYS, 'LARK_RUN_STOP_AT',
+]);
+
+/**
+ * Whether a variable binds a process to one agent run: its frontend and chat,
+ * its workflow token and endpoint, its deadline, the session it runs in. They
+ * are only good for that run, so a bridge started from an agent's shell must
+ * not keep them: its checks and tools would act with a binding that is gone.
+ */
+export function isRunBinding(key: string): boolean {
+  return RUN_BINDING_KEYS.has(key) || key.startsWith('AGENT_WORKFLOW_');
+}
+
 export interface LarkChannelEnvContext {
   profile?: string;
   rootDir?: string;
