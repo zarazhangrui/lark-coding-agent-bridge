@@ -260,6 +260,21 @@ describe('landing members\' work on a shared branch', () => {
     expect(await h.runs()).toHaveLength(1);
   }, 60_000);
 
+  // 97 and 75 are the precheck wrapper's own infrastructure exits (no slot, configure): the commits were never
+  // judged, so the member is told to retry rather than to rework them.
+  it('says a precheck that could not run is infrastructure, not the commits', async () => {
+    const h = await fixture();
+    const blocked = node(`console.error('PRECHECK-INFRA-BLOCKED reason=no-slot slots=32 wait=900s');process.exit(97)`);
+    await h.configure([h.logged()], { precheck: [blocked] });
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    const answer = await a.land() as Extract<LandReport, { status: 'check_failed' }>;
+    expect(answer).toMatchObject({ status: 'check_failed', commands: [{ code: 97 }] });
+    expect(answer.reason).toContain('could not run (exit 97: infrastructure, not the commits)');
+    // The same commits go through once the precheck can run.
+    await h.configure([h.logged()], { precheck: [node('process.exit(0)')] });
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
+  }, 60_000);
+
   it('runs the checks and the precheck with Git told to leave the index unlocked when it only reads', async () => {
     const h = await fixture();
     // `git status` locks the index to save what it refreshed unless it is told not to, and a check that is stopped then leaves the lock.

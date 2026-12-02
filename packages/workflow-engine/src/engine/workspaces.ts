@@ -1218,6 +1218,11 @@ export class WorkflowWorkspaces {
       if (at !== head) { await this.reset(ws, head, signal); at = head; }
       const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt));
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
+      // The wrapper's 97 (no slot) and 75 (configure) exits say it could not run at all: the commits were never judged,
+      // and the member must retry rather than rework them. Its marker keeps a content red that ends in those codes out.
+      const blocked = commands.find(result => (result.code === 97 || result.code === 75)
+        && `${result.stdout}\n${result.stderr}`.includes('PRECHECK-INFRA-BLOCKED'));
+      if (blocked) return { ...failed, reason: `The precheck could not run (exit ${blocked.code}: infrastructure, not the commits); retry the same submission once the precheck is free` };
       if (commands.length !== landing.precheck.length || commands.some(result => result.code)) return failed;
       const after = await this.clean(ws, signal).catch((error: Error) => error.message);
       if (typeof after === 'string') return { ...failed, reason: after };
