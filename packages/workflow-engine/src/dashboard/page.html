@@ -914,9 +914,9 @@ function probes(checks, checking) {
   const span = ms => ms < 90e3 ? Math.max(1, Math.round(ms / 1000)) + '秒' : Math.round(ms / 60e3) + '分';
   if (!checks.length && !checking) return h('span', { class: 'faint' }, '—');
   return h('span', { class: 'probes' }, checks.map(check => h('span', { class: 'probe ' + (check.passed ? 'ok' : 'no') + (check.slow ? ' slow' : ''),
-    title: `前 ${check.submissions} 笔叠在一起 · ${dur(check.ms)} · ${check.passed ? '通过' : '不过'}` + (check.slow ? ' · 远慢于平时' : '') + (check.command ? `\n${check.command}（退出码 ${check.code}）` : '') + (check.reason ? `\n${check.reason}` : '') },
-    (check.passed ? '✓ ' : '✗ ') + check.submissions, h('small', {}, ' ' + span(check.ms)))),
-    checking ? h('span', { class: 'probe now', title: `正在检查前 ${checking.submissions} 笔叠在一起的结果` }, '… ' + checking.submissions, h('small', {}, ' ', tick('for', checking.since))) : null);
+    title: `${check.submissions ? `前 ${check.submissions} 笔叠在一起` : '分支头自身，不含任何提交'} · ${dur(check.ms)} · ${check.passed ? '通过' : '不过'}` + (check.slow ? ' · 远慢于平时' : '') + (check.command ? `\n${check.command}（退出码 ${check.code}）` : '') + (check.reason ? `\n${check.reason}` : '') },
+    (check.passed ? '✓ ' : '✗ ') + (check.submissions || '分支头'), h('small', {}, ' ' + span(check.ms)))),
+    checking ? h('span', { class: 'probe now', title: checking.submissions ? `正在检查前 ${checking.submissions} 笔叠在一起的结果` : '正在检查分支头自身' }, '… ' + (checking.submissions || '分支头'), h('small', {}, ' ', tick('for', checking.since))) : null);
 }
 function paintLanding(d) {
   if (!d.configured && !d.submitted.length && !d.returned.length && !d.branches.length) return h('div', { class: 'empty' }, '这个工作流没有配置落地（脚本没有调用 configureLanding）。');

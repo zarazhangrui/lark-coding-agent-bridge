@@ -286,11 +286,12 @@ describe('landing members\' work on a shared branch', () => {
 
   it('lets the checks print as much as they like and reports the end of it', async () => {
     const h = await fixture();
-    const noisy = (code: number) => node(`process.stdout.write('x'.repeat(3e6)+'last line');process.stderr.write('e'.repeat(3e6)+'last error');process.exitCode=${code}`);
+    const noisy = (code: number | string) => node(`process.stdout.write('x'.repeat(3e6)+'last line');process.stderr.write('e'.repeat(3e6)+'last error');process.exitCode=${code}`);
     await h.configure([noisy(0)], { precheck: [noisy(0)] });
     const a = await h.member('a'); await a.commit('a.txt', 'a\n');
     expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
-    await h.configure([noisy(3)]);
+    // The checks pass on the branch as it is and fail on what b adds: it is b that hears of it.
+    await h.configure([noisy("require('fs').existsSync('b.txt')?3:0")]);
     const b = await h.member('b'); await b.commit('b.txt', 'b\n');
     const failed = await b.land() as Extract<LandReport, { status: 'check_failed' }>;
     expect(failed).toMatchObject({ status: 'check_failed', commands: [{ code: 3 }] });
@@ -617,6 +618,69 @@ describe('a landing branch that only the queue moves', () => {
     expect(await h.branch()).not.toHaveProperty('retrying');
   }, 60_000);
 
+  it('blames no submission for checks that fail on the branch head itself, tells the main agent once, and goes on by itself when they pass there again', async () => {
+    const h = await fixture({ haltPollMs: 30 });
+    const broken = join(h.dir, 'broken');
+    // What the checks depend on lies outside the tree, as an environment does.
+    const landing = await h.configure([h.logged(`if(fs.existsSync(${JSON.stringify(broken)})){console.error('the environment is broken');process.exit(7)}`)]);
+    const first = await h.member('first'); await first.commit('first.txt', 'x\n');
+    expect(await first.land()).toMatchObject({ status: 'landed' });
+    const tip = await git(h.repo, 'rev-parse', landing.targetRef);
+    await writeFile(broken, '');
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    const notices: Array<[string, boolean]> = [];
+    const before = (await h.runs()).length;
+    const report = h.manager.land(h.ctx, { workspace: a.ws.id, taskId: 'a', noticed: (notice, halted) => { notices.push([notice, halted]); }, submitted: () => ({ key: 'item-a', member: 'a' }) });
+    // One run with the submission, one of the head alone, and then the head alone again and again.
+    await vi.waitFor(async () => expect((await h.runs()).length).toBeGreaterThanOrEqual(before + 5), { timeout: 20_000, interval: 20 });
+    expect(notices).toHaveLength(1);
+    expect(notices[0]![1]).toBe(false);
+    expect(notices[0]![0]).toContain(`分支头 ${tip.slice(0, 10)} 自身过不了落地检查`);
+    expect(notices[0]![0]).toContain('the environment is broken');
+    expect(notices[0]![0]).toContain('没有提交因此被退回');
+    expect(await h.branch()).toMatchObject({ head: tip, waiting: expect.any(Number), halted: expect.stringContaining('落地暂停') });
+    expect(await git(h.repo, 'rev-parse', landing.targetRef)).toBe(tip);
+    await rm(broken);
+    expect(await report).toMatchObject({ status: 'landed', commits: 1 });
+    expect(notices).toHaveLength(1);
+    expect(await h.branch()).not.toHaveProperty('halted');
+    expect((await git(h.repo, 'ls-tree', '--name-only', landing.targetRef)).split('\n')).toContain('a.txt');
+    const ledger = await h.trains(50);
+    // The halt is written down once, with the run that found it; the looks that followed are not.
+    expect(ledger.filter(train => train.outcome === 'halted')).toHaveLength(1);
+    expect(ledger.find(train => train.outcome === 'halted')).toMatchObject({ checks: [{ submissions: 1, passed: false, code: 7 }, { submissions: 0, passed: false, code: 7 }], submissions: [{ key: 'item-a', outcome: 'next' }] });
+    expect(ledger[0]).toMatchObject({ outcome: 'done', checks: [{ submissions: 0, passed: true }, { submissions: 1, passed: true }], submissions: [{ key: 'item-a', outcome: 'landed' }] });
+  }, 60_000);
+
+  it('still turns back the first submission when the head it stands on passes, and on a head that does not tries what was put at the head of the queue: it lands a repair and answers one that falls short', async () => {
+    const h = await fixture({ haltPollMs: 30 });
+    const broken = join(h.dir, 'broken');
+    // Fails with bad.txt, and on a broken environment unless the tree holds the repair.
+    await h.configure([h.logged(`if(fs.existsSync('bad.txt')){console.error('bad.txt is here');process.exit(3)}if(fs.existsSync(${JSON.stringify(broken)})&&!fs.existsSync('repair.txt')){console.error('broken');process.exit(7)}`)]);
+    const first = await h.member('first'); await first.commit('first.txt', 'x\n');
+    expect(await first.land()).toMatchObject({ status: 'landed' });
+    const bad = await h.member('bad'); await bad.commit('bad.txt', 'x\n');
+    const before = (await h.runs()).length;
+    expect(await bad.land()).toMatchObject({ status: 'check_failed', commands: [{ code: 3 }] });
+    // The submission alone, then the head alone, which passed.
+    expect(await h.runs()).toHaveLength(before + 2);
+    await writeFile(broken, '');
+    const [a, repair] = await Promise.all([h.member('a'), h.member('repair')]);
+    await a.commit('a.txt', 'a\n'); await repair.commit('repair.txt', 'r\n');
+    const waits = a.land();
+    await vi.waitFor(async () => expect((await h.branch()).halted).toContain('落地暂停'), { timeout: 20_000, interval: 20 });
+    // A repair that does not repair is answered like any submission that fails, so whoever put it first can try again.
+    const short = await h.member('short'); await short.commit('short.txt', 's\n');
+    const failed = short.land();
+    await vi.waitFor(() => expect(h.manager.expedite(h.state.workflowId, short.submitted()?.headCommit ?? '', 'Put first by main: it repairs the head')).toBe('expedited'), { timeout: 20_000, interval: 20 });
+    expect(await failed).toMatchObject({ status: 'check_failed', commands: [{ code: 7 }] });
+    expect((await h.branch()).halted).toContain('落地暂停');
+    const fixed = repair.land();
+    await vi.waitFor(() => expect(h.manager.expedite(h.state.workflowId, repair.submitted()?.headCommit ?? '', 'Put first by main: it repairs the head')).toBe('expedited'), { timeout: 20_000, interval: 20 });
+    expect(await fixed).toMatchObject({ status: 'landed', commits: 1 });
+    expect(await waits).toMatchObject({ status: 'landed', commits: 1 });
+    expect(await h.branch()).not.toHaveProperty('halted');
+  }, 60_000);
 });
 
 describe('stacking a train', () => {
@@ -716,9 +780,10 @@ describe('stacking a train', () => {
     expect(await git(h.repo, 'rev-parse', `${failed.headCommit}~1`)).toBe(failed.targetCommit);
     expect(await git(h.repo, 'log', '-1', '--format=%s', failed.headCommit)).toBe('bad.txt, by another');
     const [third, second, first] = await h.trains(3);
-    expect(first).toMatchObject({ checks: [{ submissions: 2, passed: false }, { submissions: 1, passed: false }],
+    // Each train that turns back its first submission has seen the checks pass on the branch without it.
+    expect(first).toMatchObject({ checks: [{ submissions: 2, passed: false }, { submissions: 1, passed: false }, { submissions: 0, passed: true }],
       submissions: [{ member: 'bad', outcome: 'check_failed' }, { member: 'twin', outcome: 'next' }, { member: 'c', outcome: 'next' }] });
-    expect(second).toMatchObject({ checks: [{ submissions: 2, passed: false }, { submissions: 1, passed: false }],
+    expect(second).toMatchObject({ checks: [{ submissions: 2, passed: false }, { submissions: 1, passed: false }, { submissions: 0, passed: true }],
       submissions: [{ member: 'twin', outcome: 'check_failed' }, { member: 'c', outcome: 'next' }] });
     expect(third).toMatchObject({ checks: [{ submissions: 1, passed: true }], submissions: [{ member: 'c', outcome: 'landed' }] });
     expect((await git(h.repo, 'ls-tree', '--name-only', landing.targetRef)).split('\n').sort()).toEqual(['blocker.txt', 'c.txt', 'shared.txt']);

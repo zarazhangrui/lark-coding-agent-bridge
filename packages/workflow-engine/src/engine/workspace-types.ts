@@ -175,7 +175,7 @@ export interface LandingTrain {
   submissions: Array<{ key?: string; member?: string; workspace: string; headCommit: string; commits: number; outcome: string; front?: string }>;
   /**
    * Every run of the checks, in the order they ran: `submissions` says how many of the stacked submissions the commit
-   * under test held, `slow` that it ran far longer than usual, `command` and `code` which command failed, and `reason`
+   * under test held (none: the branch head itself, looked at before a submission is blamed), `slow` that it ran far longer than usual, `command` and `code` which command failed, and `reason`
    * what else was wrong (the checks left files behind, or the run was stopped).
    */
   checks: Array<{ submissions: number; headCommit: string; ms: number; passed: boolean; slow?: true; command?: string; code?: number; reason?: string }>;
@@ -183,7 +183,7 @@ export interface LandingTrain {
    * `done` when the train answered its submissions or sent them on to the next one; `restacked` when it stopped to run
    * again without a submission that was withdrawn; `preempted` when it stopped for a submission that was put at the
    * head of the queue, and runs again after the train that carries that one; `halted` and `retrying` when it kept them
-   * for a branch that has to be settled or for a failure of its own;
+   * for a branch that has to be settled, or whose head fails the checks by itself, or for a failure of its own;
    * `moved` when the branch was moved from outside while its checks ran, so it landed nothing: the submission that
    * failed them was answered and the ones that passed ride the next train on their own; `failed` when it gave them up.
    */

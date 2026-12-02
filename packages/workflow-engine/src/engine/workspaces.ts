@@ -113,8 +113,11 @@ interface Candidate { ws: WorkspaceBinding; base: string; head: string; commits:
   proven?: object }
 /** A Git command that failed. In a train's worktree that is the train's trouble, not that of the submissions it carries. */
 class GitFailure extends Error {}
-/** The landing branch is somewhere the queue cannot accept; its submissions wait until the main agent has settled it. */
-class LandingHalted extends Error { constructor(readonly notice: string) { super(notice); } }
+/**
+ * The queue cannot land on the branch as it is, and its submissions wait. `standing` says the main agent has to settle
+ * the branch first; without it the train goes on by itself once the branch head passes the checks again.
+ */
+class LandingHalted extends Error { constructor(readonly notice: string, readonly standing = true) { super(notice); } }
 /** A submission was withdrawn from a train that had stacked it: the train stops and runs again without it. */
 class Restacked extends Error {}
 /** A submission was put at the head of the queue: a train that carries others too stops, and runs again after the one that lands it. */
@@ -141,6 +144,8 @@ interface TrainRun { batch: Candidate[]; since: number; step: 'stacking' | 'chec
 interface Train { queue: Candidate[]; running: boolean; trouble?: TrainTrouble; current?: TrainRun;
   /** The halt the train waits out, as the main agent was told of it. */
   halted?: string;
+  /** The branch head the checks failed on with no submission on it: while the branch stays there it is looked at first. */
+  red?: string;
   /** Ends the wait the train is in, when something it waits for may have changed. */
   wake?: () => void }
 /** One use of a train's worktree (see `LandingUse`): `began` once its turn has come, `detail` what it runs there. */
@@ -1403,10 +1408,13 @@ export class WorkflowWorkspaces {
         try {
           if (!landing) throw new Error('Landing is not configured; the script calls configureLanding first');
           if (train.trouble) await this.mend(batch[0]!.ws, train.trouble).catch(() => undefined);
-          const again = await this.round(landing, batch, train.trouble, run);
+          const again = await this.round(landing, batch, train, run);
           train.current = undefined;
           this.requeue(train, again);
-          train.trouble = undefined; train.halted = undefined;
+          // A run that ends without a word on a head the checks fail on (it carried only what was put first, and that
+          // failed too) leaves that halt as the main agent was told of it.
+          train.trouble = undefined;
+          if (!train.red) train.halted = undefined;
           this.logTrain(run, run.moved ? 'moved' : 'done');
           this.tidy(key, batch[0]!.ws.repository);
         } catch (error) {
@@ -1425,9 +1433,11 @@ export class WorkflowWorkspaces {
             // Nothing is wrong with the submissions: they keep their place and board again once the branch is settled.
             // The main agent hears of the halt once, through whichever of them can still pass it on.
             this.requeue(train, left);
-            if (train.halted !== error.notice) { train.halted = error.notice; left.find(candidate => candidate.noticed)?.noticed!(error.notice, true); }
+            const repeated = train.halted === error.notice;
+            if (!repeated) { train.halted = error.notice; left.find(candidate => candidate.noticed)?.noticed!(error.notice, error.standing); }
             wait = this.timing.haltPollMs;
-            this.logTrain(run, 'halted', error);
+            // A branch head the checks fail on is checked again on every look; only the first of those runs is kept.
+            if (!repeated || batch.some(candidate => candidate.settled)) this.logTrain(run, 'halted', error);
             return;
           }
           wait = this.closed ? undefined : this.retryDelay(train, error);
@@ -1479,6 +1489,14 @@ export class WorkflowWorkspaces {
     train.trouble = { failures, since: train.trouble?.since ?? Date.now(), reason, repeated: train.trouble?.reason === reason,
       ...(train.trouble?.mended ? { mended: train.trouble.mended } : {}) };
     return delays[failures - 1]!;
+  }
+  /** What the main agent is told when the checks fail on the branch head itself (see `round`). */
+  private red(landing: WorkspaceLanding, head: string, failed: CheckFailure): string {
+    const broke = failed.commands.find(result => result.code);
+    const why = broke ? `${broke.argv.join(' ').slice(0, 200)} 退出码 ${broke.code}：${(broke.stderr || broke.stdout).trim().slice(-600)}` : failed.reason ?? '检查没有跑完';
+    return `落地暂停：落地分支 ${landing.targetRef} 的分支头 ${short(head)} 自身过不了落地检查（${why}）。这不是队列里哪一笔提交造成的：没有提交因此被退回，队列原样保留，成员照常 submit_work。`
+      + `引擎每 ${Math.round(this.timing.haltPollMs / 1000)} 秒在分支头上重跑一次检查，通过后自动继续落地。`
+      + '常见原因：检查依赖树外的东西（环境变量、时间、外部文件）而它变了，或分支头是队列外接纳、没有过检的提交。修复提交用 expedite_work 提到队首（单独成班，过检即落；它自己过不了检查会照常退回）；检查本身有误就用 configure_landing 改检查。';
   }
   /** What the main agent hears about a train that failed for a reason of its own; it travels with the next reports. */
   private troubled(ws: WorkspaceBinding, trouble: TrainTrouble, recovered: boolean): string {
@@ -1732,14 +1750,16 @@ export class WorkflowWorkspaces {
    * (`Restacked`) and runs again without them. It also stops when a submission is put at the head of the queue
    * (`Preempted`), which the next train lands first. Returns the submissions to queue again.
    */
-  private async round(landing: WorkspaceLanding, batch: Candidate[], trouble: TrainTrouble | undefined, run: TrainRun): Promise<Candidate[]> {
-    const { signal } = this.stopping, { targetRef } = landing, { ws } = batch[0]!;
+  private async round(landing: WorkspaceLanding, batch: Candidate[], train: Train, run: TrainRun): Promise<Candidate[]> {
+    const { signal } = this.stopping, { targetRef } = landing, { ws } = batch[0]!, { trouble } = train;
     const path = await this.trainWorktree(ws, signal);
     const deadlineAt = Math.max(...batch.map(candidate => candidate.ctx.state.deadlineAt));
     // The branch may have been moved since the members rebased onto it.
     const verdict = await this.inspect(landing, ws, deadlineAt);
     if (verdict.halt) throw new LandingHalted(verdict.notice ?? verdict.halt);
     const expected = verdict.head, key = this.trainKey(ws);
+    // `train.red` is only ever the head the branch is at.
+    if (train.red !== expected) train.red = undefined;
     // A train that got here after failing for a reason of its own says so; the main agent can tell the members.
     const notice = [this.unsaid.get(key), trouble ? this.troubled(ws, trouble, true) : undefined].filter(Boolean).join('\n') || undefined;
     let said = false;
@@ -1810,12 +1830,33 @@ export class WorkflowWorkspaces {
       } catch (error) { noted(undefined, error); throw error; }
       return noted();
     };
-    // heads[n] is the stack after n submissions, each of which added to it. The branch head, heads[0], passed when it landed.
-    let good = 0, bad = stack.length + 1, failure: CheckFailure | undefined;
+    /**
+     * Runs the checks on the branch head with nothing on it. They passed there when the queue landed it, and can fail
+     * there all the same: they depend on something outside the tree that has changed, or the head was adopted without
+     * them. No submission is to blame for that, so none is turned back: the train waits and looks again.
+     */
+    const sound = async (): Promise<void> => {
+      const failed = expected ? await check(start, 0) : undefined;
+      if (!failed) { train.red = undefined; return; }
+      // The notice of a halt that goes on is the one the main agent was told, whatever this run printed.
+      const notice = train.red && train.halted ? train.halted : this.red(landing, expected!, failed);
+      train.red = expected!;
+      throw new LandingHalted(notice, false);
+    };
+    // heads[n] is the stack after n submissions, each of which added to it.
+    let good = 0, bad = stack.length + 1, failure: CheckFailure | undefined, vetted = false;
+    // A head the checks failed on is looked at before a search on top of it. What was put at the head of the queue is
+    // not held up by it: it may be the repair, and whoever put it there hears when it fails as well.
+    const front = batch[0]!.front !== undefined;
+    if (train.red && stack.length && !front) { await sound(); vetted = true; }
     for (let probe = stack.length; bad - good > 1; probe = Math.floor((good + bad) / 2)) {
       const failed = await check(heads[probe]!, probe);
       if (failed) { bad = probe; failure = failed; } else good = probe;
     }
+    // The search ended at the first submission: it is to blame only if the head it stands on passes.
+    if (failure && !good && !vetted && !front) await sound();
+    // What passed stands on the head, so the head is sound with it: a repair has arrived.
+    if (good) train.red = undefined;
     // From here the branch moves, and no submission of the stack can be taken back (see `withdraw`).
     withdrawn();
     run.step = 'landing';
@@ -2239,7 +2280,7 @@ export class WorkflowWorkspaces {
           ...(back.length ? { turnedBack: back.slice(0, 8).map(entry => ({ ...(entry.key ? { key: entry.key } : {}), ...(entry.member ? { member: entry.member } : {}), status: entry.outcome })) } : {}) };
       });
       branches.push({ repository: ws.repository, head, ...(known ? { landed: known.head } : {}), waiting: train?.queue.length ?? 0,
-        ...(known?.halt && known.halt.head === head ? { halted: known.halt.reason } : {}),
+        ...(known?.halt && known.halt.head === head ? { halted: known.halt.reason } : train?.halted && train.red === head ? { halted: train.halted.slice(0, 2000) } : {}),
         ...(train?.current ? { train: { submissions: train.current.batch.length, step: train.current.step, checks: train.current.checks, since: train.current.since,
           ...(train.current.batch.some(candidate => candidate.front !== undefined) ? { front: true as const } : {}) } } : {}),
         ...(train?.trouble ? { retrying: { failures: train.trouble.failures, since: train.trouble.since, reason: train.trouble.reason } } : {}),

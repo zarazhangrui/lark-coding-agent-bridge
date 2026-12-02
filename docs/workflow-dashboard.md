@@ -78,7 +78,7 @@ A swarm whose members land work with `submit_work` hands its commits to a queue,
 | The latest trains: how many submissions each took, landed and sent on, every run of the checks with the size of the stack it ran on and its duration, and whom it turned back | `landing_trains`, the landing ledger |
 | The checks, the precheck, the batch size and the protected paths, with what the main agent changed | The landing records of the workspace store |
 
-The runs of a train's checks are drawn in the order they ran, each with the number of submissions in the stack under test: a train whose whole stack fails halves it until it has found the first submission that breaks the checks. When the latest trains each landed nothing and turned back the first submission of a stack of several, the tab says so: the checks then fail whatever is submitted, which points at the branch head or the checks themselves and not at the submissions.
+The runs of a train's checks are drawn in the order they ran, each with the number of submissions in the stack under test: a train whose whole stack fails halves it until it has found the first submission that breaks the checks, and a run on `分支头` is the branch head with no submission on it, which a train looks at before it blames the first one. When the latest trains each landed nothing and turned back the first submission of a stack of several, the tab says so: the checks then fail whatever is submitted, which points at the branch head or the checks themselves and not at the submissions.
 
 A bridge that does not write `landing_live` or the ledger leaves those parts empty; the counts from the journal and the configuration are shown all the same.
 
