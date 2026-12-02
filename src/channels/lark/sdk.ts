@@ -52,16 +52,42 @@ export function shouldSuppressSdkErrorLog(args: unknown[]): boolean {
   return args.some(isSuppressedSdkMessage);
 }
 
-function buildQuietLogger(): {
+/** The API's answer to a call made with a scope the app was never granted. */
+const APP_SCOPE_MISSING = 99991672;
+
+/** The message of a missing-scope answer among the logged values; it names the scopes and where to apply. */
+function missingScopeAnswer(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = missingScopeAnswer(item);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (codeFromObj(value) !== APP_SCOPE_MISSING) return undefined;
+  const answer = value as { msg?: unknown; response?: { data?: { msg?: unknown } } };
+  const msg = answer.response?.data?.msg ?? answer.msg;
+  return typeof msg === 'string' ? msg : String(APP_SCOPE_MISSING);
+}
+
+export function buildQuietLogger(): {
   error: (...m: unknown[]) => void;
   warn: (...m: unknown[]) => void;
   info: (...m: unknown[]) => void;
   debug: (...m: unknown[]) => void;
   trace: (...m: unknown[]) => void;
 } {
+  // A missing scope fails the same call the same way until someone grants it:
+  // the first answer says what to grant, repeating it only buries that line.
+  const reportedMissingScopes = new Set<string>();
   return {
     error: (...args: unknown[]) => {
       if (shouldSuppressSdkErrorLog(args)) return;
+      const missingScope = missingScopeAnswer(args);
+      if (missingScope !== undefined) {
+        if (reportedMissingScopes.has(missingScope)) return;
+        reportedMissingScopes.add(missingScope);
+      }
       log.warn('sdk', 'error', { args: stringifyArgs(args) });
     },
     warn: (...args: unknown[]) => log.warn('sdk', 'warn', { args: stringifyArgs(args) }),
@@ -71,12 +97,39 @@ function buildQuietLogger(): {
   };
 }
 
+/**
+ * What to log of an error the SDK hands over. node-sdk summarises a failed
+ * call itself, but only when the error comes from its own copy of axios; ours
+ * come from the profile's HTTP client, so it passes the raw error on, and that
+ * serialises as the client's agents and sockets, which fill the line before
+ * the API's answer is reached.
+ */
+function loggable(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(loggable);
+  if (!(value instanceof Error)) return value;
+  const failed = value as Error & {
+    config?: { method?: unknown; url?: unknown; params?: unknown };
+    response?: { status?: unknown; data?: { code?: unknown; error?: { log_id?: unknown } } };
+  };
+  return {
+    message: failed.message,
+    method: failed.config?.method,
+    url: failed.config?.url,
+    params: failed.config?.params,
+    status: failed.response?.status,
+    code: failed.response?.data?.code,
+    logId: failed.response?.data?.error?.log_id,
+    // Last: a long line is cut at its end, and the stack is what can be spared.
+    stack: failed.stack,
+  };
+}
+
 function stringifyArgs(args: unknown[]): string {
   return args
     .map((a) => {
       if (typeof a === 'string') return a;
       try {
-        return JSON.stringify(a);
+        return JSON.stringify(loggable(a));
       } catch {
         return String(a);
       }

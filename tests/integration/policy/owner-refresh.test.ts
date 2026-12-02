@@ -5,6 +5,7 @@ import {
   type AppInfoSource,
 } from '../../../src/policy/owner';
 import { isCreator, type RuntimeControls } from '../../../src/policy/access';
+import { log } from '../../../src/core/logger';
 
 describe('owner refresh', () => {
   afterEach(() => {
@@ -50,6 +51,24 @@ describe('owner refresh', () => {
     expect(controls.ownerRefreshState).toBe('failed');
     expect(controls.ownerRefreshError).toContain('permission denied');
     expect(isCreator(controls, 'ou_previous')).toBe(false);
+  });
+
+  it('reports a failure when it appears or changes, not on every refresh', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const controls: RuntimeControls = { ownerRefreshState: 'unknown' };
+    const denied = () => new Error('Request failed with status code 400 (API code 99991672: Access denied.)');
+    const source = fakeAppInfoSource([denied(), denied(), new Error('socket hang up'), denied(), 'ou_owner', denied()]);
+
+    for (let refresh = 0; refresh < 6; refresh += 1) await refreshOwnerControls(controls, source, 'cli_test');
+
+    expect(warn.mock.calls.map(([, event, fields]) => `${event}: ${String(fields?.error)}`)).toEqual([
+      'owner_refresh_failed: Request failed with status code 400 (API code 99991672: Access denied.)',
+      'owner_refresh_failed: socket hang up',
+      'owner_refresh_failed: Request failed with status code 400 (API code 99991672: Access denied.)',
+      'owner_refresh_failed: Request failed with status code 400 (API code 99991672: Access denied.)',
+    ]);
+    expect(controls.ownerRefreshState).toBe('failed');
+    warn.mockRestore();
   });
 
   it('refreshes immediately and then every 30 minutes while the controller is running', async () => {

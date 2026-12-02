@@ -28,10 +28,16 @@ async function listen(server: Server) {
   return address.port;
 }
 
+const SCOPE_DENIAL = 'Access denied. One of the following scopes is required: [im:message:readonly, im:message].';
+
 async function fixture() {
   const origin = createServer(async (request, response) => {
     if (request.url === '/redirect') {
       response.writeHead(302, { location: `http://127.0.0.1:${port}/result` }); response.end(); return;
+    }
+    if (request.url === '/denied' || request.url === '/broken') {
+      response.writeHead(400, { 'content-type': request.url === '/denied' ? 'application/json' : 'text/plain' });
+      response.end(request.url === '/denied' ? JSON.stringify({ code: 99991672, msg: SCOPE_DENIAL }) : 'bad gateway page'); return;
     }
     const chunks = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -122,6 +128,19 @@ describe('Lark transport through a real local proxy', () => {
     socket.close(); await once(socket, 'close');
     await new Promise<void>(resolve => wss.close(() => resolve()));
     expect(f.hits).toEqual([`bridge.invalid:${f.port}`]);
+  });
+
+  it('says what the API answered when it rejects a call', async () => {
+    const f = await fixture();
+    const transport = network({ proxy: 'direct' });
+    const denied = await transport.httpInstance.get(`http://127.0.0.1:${f.port}/denied`).catch((error: unknown) => error);
+    expect(denied).toMatchObject({
+      message: `Request failed with status code 400 (API code 99991672: ${SCOPE_DENIAL})`,
+      response: { status: 400, data: { code: 99991672 } },
+    });
+    // A body that is not an API answer has nothing to add.
+    await expect(transport.httpInstance.get(`http://127.0.0.1:${f.port}/broken`))
+      .rejects.toThrow(/^Request failed with status code 400$/);
   });
 
   it('preserves request cancellation', async () => {

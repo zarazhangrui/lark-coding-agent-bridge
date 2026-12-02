@@ -34,13 +34,13 @@ export async function refreshOwnerControls(
     controls.ownerRefreshedAt = Date.now();
     delete controls.ownerRefreshError;
   } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    // A standing cause (a scope the app lacks) fails every refresh the same
+    // way; it is reported when it appears or changes, not every half hour.
+    if (error !== controls.ownerRefreshError) log.warn('access', 'owner_refresh_failed', { appId, error });
     controls.ownerRefreshState = 'failed';
     controls.ownerRefreshedAt = Date.now();
-    controls.ownerRefreshError = err instanceof Error ? err.message : String(err);
-    log.warn('access', 'owner_refresh_failed', {
-      appId,
-      error: controls.ownerRefreshError,
-    });
+    controls.ownerRefreshError = error;
   }
 }
 

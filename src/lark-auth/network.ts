@@ -55,6 +55,19 @@ export function larkProxyResolver(config: LarkNetworkConfig = {}, env: NodeJS.Pr
   };
 }
 
+/**
+ * A rejected call throws "Request failed with status code 400". Why — the
+ * scope the app lacks, the field that is invalid — is in the body the API
+ * sent back, and callers log and show `error.message`, so it is told there.
+ */
+function withApiAnswer(error: unknown): unknown {
+  const data = (error as { response?: { data?: unknown } } | undefined)?.response?.data;
+  if (!(error instanceof Error) || !data || typeof data !== 'object') return error;
+  const { code, msg } = data as { code?: unknown; msg?: unknown };
+  if (typeof code === 'number' && typeof msg === 'string') error.message += ` (API code ${code}: ${msg})`;
+  return error;
+}
+
 /** A profile's Feishu/Lark HTTP and WebSocket transport. */
 export class LarkNetwork {
   private readonly dispatcher: Agent;
@@ -78,10 +91,11 @@ export class LarkNetwork {
     });
     // Preserve node-sdk's response contract, including binary/stream replies
     // and the headers used by file download helpers.
-    http.interceptors.response.use(response =>
-      (response.config as { $return_headers?: boolean }).$return_headers
+    http.interceptors.response.use(
+      response => (response.config as { $return_headers?: boolean }).$return_headers
         ? { data: response.data, headers: response.headers }
         : response.data,
+      error => Promise.reject(withApiAnswer(error)),
     );
     // Axios' type cannot express the SDK response-unwrapping interceptor.
     this.httpInstance = http as unknown as NonNullable<LarkChannelOptions['httpInstance']>;
