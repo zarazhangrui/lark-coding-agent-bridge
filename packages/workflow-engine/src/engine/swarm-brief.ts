@@ -178,8 +178,11 @@ export interface BriefFacts {
   asked: ReadonlyArray<{ seq: number; to: string; minutes: number; text: string }>;
   /** The answers to asks of its own that entered its last turn while it ran (turn-mail.ts). */
   answered: ReadonlyArray<{ ask: number; post: number; from: string }>;
-  /** For the first turn of a new session of the member: the note the session before it ended its last finished turn with, and whether it saved a checkpoint. */
-  left?: { note?: string; checkpoint: boolean };
+  /**
+   * For the first turn of a new session of the member: the note the session before it ended its last finished turn
+   * with, whether it saved a checkpoint, and the item it was at work on when the claim is kept for the new session.
+   */
+  left?: { note?: string; checkpoint: boolean; item?: string };
   /** A worker: the items of its queue it can claim now, and how many of those are kept for it. */
   claimable: number;
   own: number;
@@ -290,12 +293,14 @@ function standing(swarm: SwarmView, member: MemberView, facts: BriefFacts, openi
  */
 function takeoverLines(member: MemberView, facts: BriefFacts): string[] {
   const taken = member.takeover!;
-  const by = taken.by ?? 'the main agent';
-  const how = taken.was === 'failed' ? `, which had failed${taken.detail ? ` (${taken.detail.slice(0, 300)})` : ''}` : taken.was === 'retired' ? ', which had been retired' : '';
+  const by = taken.by ?? (taken.engine ? 'the workflow engine' : 'the main agent');
+  const how = taken.engine ? `, which could not go on${taken.detail ? ` (${taken.detail.slice(0, 300)})` : ''}`
+    : taken.was === 'failed' ? `, which had failed${taken.detail ? ` (${taken.detail.slice(0, 300)})` : ''}` : taken.was === 'retired' ? ', which had been retired' : '';
   const note = facts.left?.note;
   return [`This is the first turn of a new session: ${by} replaced the session that was "${member.name}" before you${how}. Nothing that session had in mind is in front of you. What it left:`,
     note ? `- The note it ended its last finished turn with: ${note.length > TAKEOVER_NOTE_CHARS ? note.slice(0, TAKEOVER_NOTE_CHARS) + '…[truncated]' : note}` : '- No note: it finished no turn.',
     ...(facts.left?.checkpoint ? ['- The checkpoint it saved, in the member context below.'] : []),
+    ...(facts.left?.item ? [`- Item "${facts.left.item}", which it was at work on and had not finished: the claim is still yours, and claim_work returns it with the progress it saved. Go on with that item before any other.`] : []),
     ...(member.workspace ? ['- Its worktree, which is yours now, as it left it, perhaps with changes it did not commit: look at git status and git log before you change anything.'] : []),
     ...(taken.brief ? [`- From ${by}, for you:\n${taken.brief}`] : []),
     `What is addressed to "${member.name}" is yours as before: its messages, the asks made of it, its to-dos and the items kept for it.`];

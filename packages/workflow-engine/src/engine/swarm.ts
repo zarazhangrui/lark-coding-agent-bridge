@@ -583,6 +583,31 @@ export function staffSwarm(state: WorkflowView, input: Record<string, unknown>, 
   return result;
 }
 
+/** New sessions in a row the engine gives a member by itself; the count starts again when the member finishes a turn. */
+const SESSION_RENEWALS = 1;
+
+/**
+ * For a member turn that failed because its session cannot go on (it is full, or the model refuses its transcript):
+ * how the engine puts the member in a new session, as staff_swarm's replace would, when it may. Every further turn in
+ * that session would fail the same way, so retrying it there only moves the failure to whoever answers for the member.
+ * Not when the session that failed is one the engine gave the member and no turn has finished in it: what fills a new
+ * session at once would fill the next one, and the member stops as failed for someone to look at.
+ */
+export function sessionRenewal(state: WorkflowView, taskId: string): ((failed: string) => void) | undefined {
+  const swarm = state.status === 'active' && state.script?.status === 'running'
+    ? state.swarms?.find(found => found.status === 'running' && found.runId === state.script!.runId && found.members.some(member => member.taskId === taskId)) : undefined;
+  const member = swarm?.members.find(item => item.taskId === taskId);
+  const agent = member && state.agents?.find(item => item.key === member.name);
+  if (!swarm || !member || !agent || swarm.finish || member.stopped || member.cleaned || (member.renewed ?? 0) >= SESSION_RENEWALS) return undefined;
+  // The first turn of the new session is a wake-up; a member that has none left would never start it.
+  if (!coordinates(swarm, member) && member.turns >= swarm.maxTurns) return undefined;
+  return failed => {
+    // As in staff_swarm's replace: the member's history ends with the turn before the one it leaves unfinished.
+    const cursor = memberCursor(state, agent, agent.activeTurnId);
+    emit(state, { type: 'swarm_member_replaced', swarmId: swarm.id, member: member.name, failed, ...(cursor ? { cursor } : {}) });
+  };
+}
+
 /**
  * A member's request to be woken after a delay. Members otherwise run only when something waits on them or their
  * queue has work, so one that waits for a long job, or wants to look at something again later, had to hold its turn open.

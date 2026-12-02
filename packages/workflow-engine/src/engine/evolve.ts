@@ -324,6 +324,8 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
       if (!event.retry) {
         found.turns.push({ key: event.key, member: event.member, taskId: event.taskId });
         if (!event.opening || again) member.turns++;
+        // A turn after the first of a session follows a finished one: the session the engine gave the member holds.
+        if (!event.opening) member.renewed = undefined;
       }
       return;
     }
@@ -352,8 +354,10 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     }
     case 'swarm_member_replaced': {
       const member = swarm(state, event.swarmId).members.find(item => item.name === event.member)!;
-      member.takeover = { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}) };
+      member.takeover = event.failed !== undefined ? { was: 'failed', detail: event.failed, engine: true }
+        : { ...(event.by ? { by: event.by } : {}), ...(member.stopped ? { was: member.stopped } : {}), ...(member.detail ? { detail: member.detail } : {}), ...(event.brief ? { brief: event.brief } : {}) };
       member.sessions = (member.sessions ?? 1) + 1;
+      member.renewed = event.failed !== undefined ? (member.renewed ?? 0) + 1 : undefined;
       // Without a latest turn the member is neither retried nor taken for failed: it starts like one that was added.
       member.stopped = undefined; member.detail = undefined; member.taskId = undefined; member.retryPending = undefined; member.lastWake = undefined; member.autoRevived = undefined;
       const agent = state.agents!.find(item => item.key === event.member)!;

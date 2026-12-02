@@ -115,9 +115,10 @@ export type DomainEvent =
   /**
    * The member goes on under its name in a new session. A turn it had not finished is given up, and what that turn
    * held of its messages is unread again. `cursor` is the member's last turn in the script's record, after which the
-   * new session's turns follow.
+   * new session's turns follow. `failed`: nobody asked for it; the engine did it because a turn failed with this in a
+   * session that could not go on.
    */
-  | { type: 'swarm_member_replaced'; swarmId: string; member: string; by?: string; brief?: string; cursor?: string }
+  | { type: 'swarm_member_replaced'; swarmId: string; member: string; by?: string; brief?: string; cursor?: string; failed?: string }
   /** The member consumes `queue` from now on instead of the queue it had; `role`, when given, replaces its role. */
   | { type: 'swarm_member_moved'; swarmId: string; member: string; queue: string; role?: string }
   /** These items' outcomes were in the brief of their lead's turn, or have no lead left to go to. */
@@ -156,7 +157,7 @@ export type DomainEvent =
   | { type: 'work_claimed'; claim: WorkClaim }
   | { type: 'claim_frozen'; claimId: string; reason: string }
   | { type: 'claim_renewed'; claimId: string; leaseUntil: number }
-  /** A host restart interrupted the claim's turn: the claim waits until `until` for its member's next attempt. */
+  /** The claim's turn ended by a host restart, or in a session the engine replaced: the claim waits until `until` for its member's next attempt. */
   | { type: 'claim_held'; claimId: string; until: number }
   /**
    * The landing queue returned the item's commits for the third time in a row: the claim keeps the item for its
@@ -165,7 +166,7 @@ export type DomainEvent =
   | { type: 'claim_returned'; claimId: string; until: number }
   /** The member handed the item's commits to the landing queue and went on; the engine holds the claim until the queue answers. */
   | { type: 'claim_submitted'; claimId: string; landing: NonNullable<WorkClaim['landing']> }
-  /** The member's next attempt took over the claim a restart had left held. */
+  /** The member's next attempt took over the claim that was held for it. */
   | { type: 'claim_adopted'; claimId: string; by: { taskId: string; attemptId: string } }
   /** A claim that ended without completing its item; `retry` returns the item to the queue while attempts remain. */
   /** `counted`: the attempt failed through its member (it gave the item up, or its turn broke down) and counts against the item's attempts. */

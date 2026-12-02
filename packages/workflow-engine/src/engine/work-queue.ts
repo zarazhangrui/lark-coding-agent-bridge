@@ -590,32 +590,33 @@ export function freezeWorkClaims(state: WorkflowView, reason: string, taskId?: s
 /**
  * A host restart cut short the turns that hold these claims. Each claim stays with its member, which still has the
  * conversation (and often the process) that was doing the work, until that member's next attempt adopts it. A
- * claim nobody adopts by `until` is released like any other abandoned claim.
+ * claim nobody adopts by `until` is released like any other abandoned claim. With `taskId`, the claim of that one
+ * turn: its member goes on in a new session, which has the member's worktree and what it saved of the item.
  */
-export function holdWorkClaims(state: WorkflowView, until: number): void {
+export function holdWorkClaims(state: WorkflowView, until: number, taskId?: string): void {
   for (const claim of state.workQueue?.claims ?? []) {
-    if (claim.status === 'active' && !claim.frozen && !claim.landing) emit(state, { type: 'claim_held', claimId: claim.id, until });
+    if (claim.status === 'active' && !claim.frozen && !claim.landing && (!taskId || claim.taskId === taskId)) emit(state, { type: 'claim_held', claimId: claim.id, until });
   }
 }
 
 /**
- * Ends the claims a restart left held whose member did not come back in time, and returns them. A held claim has
- * no turn to renew it, so its lease does not count; a member whose next turn is queued is coming back.
+ * Ends the held claims whose member did not come back in time, and returns them. A held claim has no turn to renew
+ * it, so its lease does not count; a member whose next turn is queued is coming back.
  */
 export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[] {
   const abandoned = state.workQueue?.claims.filter(claim => claim.status === 'active' && claim.heldUntil !== undefined && claim.heldUntil <= now
     && !state.tasks.some(task => task.agentId === claim.agentId && task.status === 'queued')) ?? [];
   for (const claim of abandoned) {
-    // What kept the claim says why nobody came back for it: a restart, or commits the landing queue returned three times.
+    // What kept the claim says why nobody came back for it: a restart or a new session, or commits the landing queue returned three times.
     const returned = itemById(state, claim.itemId).landing?.status === 'returned';
     endClaim(state, claim, now, 'cancelled', returned
       ? 'The landing queue returned the item\'s commits three times in a row and the member did not come back to repair them'
-      : 'Bridge restarted and the member did not resume its turn', true);
+      : 'The claim was kept for its member across a restart or a new session, and the member did not resume the work in time', true);
   }
   return abandoned;
 }
 
-/** A member's attempt takes over the claim a restart left held for it, with the claim ID and generation it had. */
+/** A member's attempt takes over the claim that was held for it, with the claim ID and generation it had. */
 export function adoptWorkClaims(state: WorkflowView, task: TaskView, attemptId: string, now: number): void {
   if (!task.agentId) return;
   for (const claim of state.workQueue?.claims ?? []) {

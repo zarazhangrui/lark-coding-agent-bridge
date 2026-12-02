@@ -241,11 +241,14 @@ export interface SwarmMember {
   /**
    * The member goes on in a new session that has not had a turn yet (staff_swarm's replace): who replaced the old
    * one when that was a lead, how the old one had ended, and what the new one is to know. The next turn opens the new
-   * session with the task, the rules and what the old one left behind.
+   * session with the task, the rules and what the old one left behind. `engine`: the engine replaced it without
+   * anyone asking, because its session could not go on.
    */
-  takeover?: { by?: string; was?: 'failed' | 'retired'; detail?: string; brief?: string };
+  takeover?: { by?: string; was?: 'failed' | 'retired'; detail?: string; brief?: string; engine?: boolean };
   /** Sessions the member has had, when more than one. */
   sessions?: number;
+  /** New sessions the engine gave the member without anyone asking since the member last finished a turn. */
+  renewed?: number;
   /** Times the engine put the member back to work after a failed turn, without anyone asking. */
   autoRevived?: number;
   /** A wake-up the member asked for with wake_me: when it is due and what it is for. Cleared by the turn it starts. */
@@ -495,8 +498,9 @@ export interface WorkClaim {
   landing?: { since: number; targetCommit: string; headCommit: string; commits: number;
     workspace?: string; result?: unknown; front?: { reason: string; at: number } };
   /**
-   * A host restart cut short the turn that holds this claim. Until its member's next attempt adopts the claim, or
-   * this time passes, the claim keeps its item, cannot be used, and does not expire by lease.
+   * A host restart cut short the turn that holds this claim, or the engine put its member in a new session. Until the
+   * member's next attempt adopts the claim, or this time passes, the claim keeps its item, cannot be used, and does
+   * not expire by lease.
    */
   heldUntil?: number;
   id: string;

@@ -177,20 +177,30 @@ export function pumpSwarms(state: WorkflowView, nativeIdKind: (agentKind: string
   return changed;
 }
 
-/** What the session a member had left for the one that takes over: the note its last finished turn ended with, and whether it saved a checkpoint. */
+/** The claim that waits for a member's next turn: the one of the turn that failed in the session the engine replaced, or that a restart cut short. */
+const keptClaim = (state: WorkflowView, agentId: string | undefined) => agentId === undefined ? undefined
+  : state.workQueue?.claims.find(claim => claim.status === 'active' && claim.heldUntil !== undefined && claim.agentId === agentId);
+
+/**
+ * What the session a member had left for the one that takes over: the note its last finished turn ended with, whether
+ * it saved a checkpoint, and the item it was at work on when its claim was kept for the new session.
+ */
 function leftBehind(state: WorkflowView, agent: NonNullable<WorkflowView['agents']>[number]): NonNullable<BriefFacts['left']> {
   const saved = checkpoint(state, agent);
   let note: string | undefined;
   // The result may have left the state with the turn it belongs to; the new session then starts without it.
   try { note = saved?.resultRef ? readArtifact(state, saved.resultRef).text.trim() || undefined : undefined; } catch { note = undefined; }
-  return { ...(note ? { note } : {}), checkpoint: saved?.state !== null && saved?.state !== undefined };
+  const kept = keptClaim(state, agent.agentId);
+  const item = kept && workItem(state, kept.itemId);
+  return { ...(note ? { note } : {}), checkpoint: saved?.state !== null && saved?.state !== undefined, ...(item ? { item: item.key } : {}) };
 }
 
 /**
  * A turn that ended without a result during this run is a failure; turns cut short by a pause are retried instead. A
  * failed turn runs once more in the member's session, as staff_swarm's revive would have it, before the member stops:
  * nobody watches a large swarm closely enough to revive each member that hit a passing fault. That a member has
- * stopped is a situation (`member`), which whoever can replace it answers for.
+ * stopped is a situation (`member`), which whoever can replace it answers for. A turn that failed because its session
+ * could not go on does not come here: its member was put in a new session when the turn ended (`sessionRenewal`).
  */
 function settleTurns(state: WorkflowView, swarm: SwarmView, _now: number): boolean {
   let changed = false;
@@ -294,9 +304,11 @@ function stopped({ swarm }: Survey): Array<Situation & { swarm: string }> {
   return swarm.members.filter(member => member.stopped === 'failed').map(member => {
     const what = member.name === swarm.lead ? ' (the lead)' : member.leads?.length ? ` (lead of ${quoted(member.leads)})` : member.queue ? ` of queue "${member.queue}"` : '';
     return { swarm: swarm.id, subject: `member:${swarm.id}:${member.name}`, kind: 'member' as const, chain: lead && lead !== member ? [lead.name, 'main'] : ['main'],
-      en: `Member "${member.name}"${what} failed and has stopped: ${brief(member.detail, 300)}. An item it had claimed is back in its queue.`,
+      en: `Member "${member.name}"${what} failed and has stopped: ${brief(member.detail, 300)}. An item it had claimed is back in its queue.`
+        + (member.renewed ? ' The engine had already given it a new session, which failed before it finished a turn: look at what fills or breaks a session at once before you replace it again.' : ''),
       act: `staff_swarm({revive: ["${member.name}"]}) lets it retry its last turn in the session it had, replace gives it a new session under its name when the session is what fails, add brings another member, and retire gives it up when the work does not need it.`,
       zh: `swarm "${swarm.key}" 的成员 ${member.name}${member.name === swarm.lead ? '（lead）' : ''} 失败并已停止（已自动重试一次）：${brief(member.detail, 200)}。`
+        + (member.renewed ? '引擎已自动给它换过一次新会话，新会话没完成一轮就又失败；再 replace 之前先查清是什么一上来就撑满或弄坏会话。' : '')
         + 'staff_swarm 的 revive 让它在原会话重试，replace 给它换新会话（原会话本身有问题时），add 补人，retire 表示不再需要它。' };
   });
 }
@@ -495,14 +507,17 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
     // A wake-up the member set for itself is due.
     const due = (member: MemberView) => member.wakeAt !== undefined && member.wakeAt <= now;
     const told = (member: MemberView) => toldSince(state, member.name, member.briefedAt ?? 0, now);
+    // The new session of a member starts with the item the session before it was at work on, when its claim was kept.
+    const carries = (member: MemberView) => Boolean(member.takeover && keptClaim(state, agents.get(member.name)?.agentId));
     // Once the lead has finished the swarm, the turns still running end it; nobody is woken again.
     const wakeable = (member: MemberView) => !member.stopped && !busy(member) && !swarm.finish
       && (member.retryPending || (member.taskId ? turnsLeft(member) && (due(member) || unread(member) || told(member) || hasWork(member) || results(member))
         // A lead starts by planning, and a member of a swarm without one that consumes no queue with the task itself;
         // a member that consumes a queue starts with its first claimable item. A new session of a member that had
-        // turns starts the same way, and for what waits on the member besides: its messages, a wake-up, results.
+        // turns starts the same way, and for what waits on the member besides: its messages, a wake-up, results, the
+        // item it carries over.
         : (!member.takeover || turnsLeft(member)) && (coordinates(swarm, member) || !member.queue || hasWork(member) || told(member)
-          || Boolean(member.takeover) && (due(member) || unread(member) || results(member)))));
+          || Boolean(member.takeover) && (due(member) || unread(member) || results(member) || carries(member)))));
     if (!swarm.members.some(busy) && !swarm.members.some(wakeable)) {
       if (lead?.stopped === 'failed') { end('failed', 'The lead failed: ' + (lead.detail ?? '')); return changed; }
       if (swarm.finish) { end('finished'); return changed; }
@@ -576,7 +591,9 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
         ...(member.workflowTool ? { workflowTool: true } : {}), ...(member.workspace ? { workspace: member.workspace } : {}),
         output: 'text' as const, selection: { agentKind: member.execution.agentKind, ...member.execution.modelSettings } };
       const mail = unread(member);
-      const forWork = Boolean(queued && (own || queued.slots > 0));
+      // A turn that carries an item over is not woken for the queue: what the queue offers wakes the member after it.
+      const carried = carries(member);
+      const forWork = Boolean(queued && (own || queued.slots > 0)) && !carried;
       let task;
       try {
         // Before its first turn a member has no messages; a new session of a member that had turns takes what the old one left unread.
@@ -593,7 +610,7 @@ function schedule(state: WorkflowView, found: Survey, holds: ReadonlyMap<string,
       // A turn woken for something else is not demand for a work item.
       if (!retry && queued && !forWork && !task.consumerMessageTurn) record({ type: 'task_message_turn_marked', taskId: task.taskId });
       if (forWork && !own) queued!.slots--;
-      record({ type: 'swarm_turn_scheduled', swarmId: swarm.id, member: member.name, key, taskId: task.taskId, retry, opening, at: now, ...(queued ? { wake: queued.wake(member) } : {}), ...(timed ? { timer: true } : {}) });
+      record({ type: 'swarm_turn_scheduled', swarmId: swarm.id, member: member.name, key, taskId: task.taskId, retry, opening, at: now, ...(queued && !carried ? { wake: queued.wake(member) } : {}), ...(timed ? { timer: true } : {}) });
       record({ type: 'script_call_recorded', call: { key, taskId: task.taskId, cached: false } });
       if (!retry) additionalTurnsAllowed--;
       slots--;

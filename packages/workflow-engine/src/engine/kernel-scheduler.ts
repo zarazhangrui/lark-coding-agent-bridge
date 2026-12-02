@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { WorkflowStopped, stopReasonOf } from './ports';
 import { workflowDigest } from './digest';
-import { abandonHeldClaims, adoptWorkClaims, cancelWork, expireWorkClaims, freezeWorkClaims, releaseWorkClaims, workContext } from './work-queue';
+import { abandonHeldClaims, adoptWorkClaims, cancelWork, expireWorkClaims, freezeWorkClaims, holdWorkClaims, releaseWorkClaims, workContext } from './work-queue';
 import { goalPrompt, pumpMainWake } from './steering';
-import { plansWork } from './swarm';
+import { plansWork, sessionRenewal } from './swarm';
 import { pumpSwarms } from './swarm-pump';
 import { settleEventWaits } from './event-waits';
 import { nestedContext } from './nested-workflow';
@@ -32,6 +32,8 @@ export const DEFAULT_TOOL_STALL_MS = 7 * 60 * 60_000;
 export const MAX_TASK_RETRIES = 3;
 /** Backoff before each retry, in order; the last entry repeats. */
 const RETRY_DELAYS_MS = [30_000, 120_000, 300_000] as const;
+/** How long the claim of a member the engine put in a new session waits for the first turn of that session. */
+const RENEWAL_CLAIM_MS = 10 * 60_000;
 /** Shortest time between two archive passes over one workflow. */
 const ARCHIVE_EVERY_MS = 30_000;
 /** Shortest time between two journal maintenance passes (compaction, retention, orphaned texts). */
@@ -497,13 +499,11 @@ export class WorkflowScheduler {
       }
       const stopped = () => result.stopReason ?? (signal?.aborted ? stopReasonOf(signal) : undefined);
       // A host shutdown ends the turn, not the member's work: the next host decides whether the claim waits for it.
-      if (ctx.host.executionLedger || stopped() !== 'shutdown') {
-        // Only a turn that broke down by itself counts against the item it held: one that was stopped, cancelled or
-        // ended while its member still held the item returns it as it is.
-        const broke = Boolean(this.stalledAttempt(taskId, attemptId)) || result.status === 'failed' && !stopped() && !signal?.aborted
-          && task.status !== 'cancelling' && !['cancelling', 'cancelled', 'binding_attention'].includes(state.status);
-        releaseWorkClaims(state, ctx.now(), 'Member turn ended without completing its claim', taskId, attemptId, broke);
-      }
+      const release = Boolean(ctx.host.executionLedger) || stopped() !== 'shutdown';
+      // Only a turn that broke down by itself counts against the item it held: one that was stopped, cancelled or
+      // ended while its member still held the item returns it as it is.
+      const broke = Boolean(this.stalledAttempt(taskId, attemptId)) || result.status === 'failed' && !stopped() && !signal?.aborted
+        && task.status !== 'cancelling' && !['cancelling', 'cancelled', 'binding_attention'].includes(state.status);
       if ((task.agentId || task.workflowTool) && result.status === 'completed' && !state.sessions.find(session => session.sessionRef === task.sessionRef)?.nativeSessionId) {
         result = { status: 'failed', error: 'Member completed without a native session ID; cannot safely continue its conversation' };
       }
@@ -552,9 +552,20 @@ export class WorkflowScheduler {
       // except read-only workflows whose transient failure retries allocate a new executionId.
       const retry = (!ctx.host.executionLedger || result.confirmedNotSubmitted === true || state.script?.readOnly === true)
         && failureKind !== undefined && this.retryDue(task, failureKind, state, cancelled);
+      // A session that is full, or whose transcript the model refuses, fails every further turn in it: a swarm member
+      // goes on in a new one, and its claim waits for it there as a claim waits for its member across a restart. A
+      // governed turn is not started again without proof that the first was not submitted, and a turn that waits for
+      // a child workflow is resumed by the child, as with a retry.
+      const renew = !ctx.host.executionLedger && !task.waitingWorkflowId && (failureKind === 'context' || failureKind === 'session') ? sessionRenewal(state, taskId) : undefined;
+      if (renew) holdWorkClaims(state, ctx.now() + RENEWAL_CLAIM_MS, taskId);
+      else if (release) releaseWorkClaims(state, ctx.now(), 'Member turn ended without completing its claim', taskId, attemptId, broke);
       emit(state, { type: 'attempt_ended', taskId, at: ctx.now(), result: outcome, ...(stopReason ? { stopReason } : {}), status,
         ...(error !== undefined ? { error } : {}), ...(resultRef ? { resultRef } : {}),
         ...(failureKind ? { failureKind, retryable: retry } : {}) });
+      if (renew) {
+        renew((error ?? 'turn failed').slice(0, 500));
+        ctx.log.warn('member-session-renewed', { workflowId, taskId, attemptId, member: taskLabel(state, task), failureKind, error: (error ?? '').slice(0, 300) });
+      }
       if (retry && failureKind) {
         const delayMs = retryDelay(task.retryCount ?? 0, ctx.host.retryDelaysMs ?? RETRY_DELAYS_MS);
         emit(state, { type: 'attempt_retry_scheduled', taskId, at: ctx.now() + delayMs, delayMs,
@@ -690,7 +701,8 @@ function classifyFailure(stalled: boolean, error: string | undefined, stopReason
   if (explicitFailureKind === 'permission_denied') return 'permission_denied';
   const message = error ?? '';
   if (!message) return explicitFailureKind || undefined;
-  if (/no native session|nativeSessionId/i.test(message)) return 'session';
+  // The session itself is what fails: there is none to resume, or its transcript holds a tool result whose call is gone.
+  if (/no native session|nativeSessionId|no tool call found for (?:tool|function call) output/i.test(message)) return 'session';
   if (/context (?:window|length)|maximum context|token limit/i.test(message)) return 'context';
   if (/(?:tool )?permission(?: check)? (?:denied|failed|refused)|denied permission|auto-denied|not permitted|not allowed|权限.*(?:拒绝|不足|未获)/i.test(message)) {
     return 'permission_denied';

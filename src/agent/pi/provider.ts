@@ -9,6 +9,17 @@ export function bindPiProvider(input: ProviderBindingInput): ResolvedModelProvid
       model: providerModel(input.model) } };
 }
 
+/** What the DeepSeek models take in one request. */
+const DEEPSEEK_CONTEXT_TOKENS = 1_048_576;
+/**
+ * Pi compacts a session when its estimate of the next request passes the window it is told of less a reserve of 16384
+ * tokens, and it counts what was added since the last response at four characters to a token. A turn's tool output
+ * runs over that: the requests the provider refused as too long were 17 to 33 thousand tokens past the point where Pi
+ * would have compacted. The reserve can be raised only in the user's Pi settings, under a provider ID the bridge
+ * makes up for each model, so Pi is told of a window with this much room left in it.
+ */
+const DEEPSEEK_CONTEXT_HEADROOM_TOKENS = 131_072;
+
 function providerModel(id: string): PiProviderRegistration['model'] {
   if (id.startsWith('deepseek')) {
     return {
@@ -17,7 +28,7 @@ function providerModel(id: string): PiProviderRegistration['model'] {
       api: 'openai-responses',
       reasoning: true,
       input: ['text', 'image'],
-      contextWindow: 1_048_576,
+      contextWindow: DEEPSEEK_CONTEXT_TOKENS - DEEPSEEK_CONTEXT_HEADROOM_TOKENS,
       maxTokens: 384_000,
       cost: {
         input: 0.3,

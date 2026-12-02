@@ -32,7 +32,8 @@ describe('agent model provider registry', () => {
         baseUrl: 'https://gateway.example/v1',
         api: 'openai-responses',
         apiKeyEnv: 'LARK_MODEL_PROVIDER_KEY_73395B78866F',
-        model: { id: 'deepseek-flash' },
+        // Less than the model takes, so that Pi compacts a session before a request is refused as too long.
+        model: { id: 'deepseek-flash', contextWindow: 1_048_576 - 131_072 },
       },
     });
     expect(resolved?.model).toMatch(/^lark_deepseek_[a-f0-9]+\/deepseek-flash$/);
