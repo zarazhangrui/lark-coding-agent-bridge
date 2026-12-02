@@ -7,7 +7,7 @@ import { newRunHostKey, probeRunHost, runHostAgent, runHostsSupported, terminate
 import { log } from '../../core/logger';
 import type { ExecSandboxSettings } from '../../platform/exec-sandbox';
 import type { SignalCell } from '../../platform/signal-cell';
-import { spawnProcess } from '../../platform/spawn';
+import { sharedCommandHost } from '../../platform/command-host';
 import { terminateChild } from '../../platform/terminate';
 import type { RunPolicyAllow } from '../../policy/run-policy';
 import { RunStopped } from '../../runtime/errors';
@@ -97,6 +97,9 @@ const runHosting: WorkerHosting = {
 
 /** Workflow runtime whose workers run through the bridge executor under the main session's run policy. */
 export function createBridgeWorkflowRuntime(deps: BridgeWorkflowRuntimeDeps): WorkflowRuntime {
+  // The worktree commands (Git, mostly) start from a small process instead of from this one; see CommandHost.
+  const commands = sharedCommandHost((event, fields) => log.warn('workflow', event, fields));
+  commands.warm();
   const allowHostManaged = deps.allowHostManaged ?? Boolean(deps.runner || deps.workerPolicy);
   const policyRules = {
     ...createBridgeWorkerPolicy({ allowHostManaged }),
@@ -246,6 +249,6 @@ export function createBridgeWorkflowRuntime(deps: BridgeWorkflowRuntimeDeps): Wo
       info: (event, fields) => log.info('workflow', event, fields),
       warn: (event, fields) => log.warn('workflow', event, fields),
     },
-    processes: { spawn: spawnProcess, killTree: child => { terminateChild(child, 'SIGKILL'); } },
+    processes: { spawn: commands.spawn, killTree: child => { terminateChild(child, 'SIGKILL'); } },
   });
 }
