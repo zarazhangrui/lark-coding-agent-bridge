@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CONTROL_ARGS } from './control-args';
 import { LANDING_HALTED, pushEvent, requireState } from '../kernel-state';
-import { assigned, closeWorkQueue, completeSubmission, enqueueFromMember, enqueueWork, frontSubmission, heldWork, holdClaim, holdSubmission, keptSubmissions, mutateWork, returnSubmission, submitClaim, submittedCommits, trackSubmission, retryWork, searchWork, settleWork, supersededView, updateWork, workItem, workOperation, workStatus, writeOverlaps, WORK_MUTATIONS } from '../work-queue';
+import { MAIN_MEMBER, assigned, closeWorkQueue, completeSubmission, enqueueFromMember, enqueueWork, frontSubmission, heldWork, holdClaim, holdSubmission, keptSubmissions, mutateWork, returnSubmission, submitClaim, submittedCommits, trackMainSubmission, trackSubmission, retryWork, searchWork, settleWork, supersededView, updateWork, workItem, workOperation, workStatus, writeOverlaps, WORK_MUTATIONS } from '../work-queue';
 import { taskAgent } from '../durable-agents';
 import { queueName } from '../work-routing';
 import { boundedInteger, scriptText } from '../script-contract';
@@ -121,6 +121,7 @@ const submissions = new WeakMap<KernelContext, Map<string, Submission>>();
  */
 const submitWork: WorkflowTool = {
   name: 'submit_work',
+  main: { kind: 'direct', doc: 'submit_work(commit)', run: (ctx, state, args, change) => submitMain(ctx, state, args, change) },
   worker: {
     verifiesRoot: true,
     prepare: (ctx, state) => ctx.scheduler.expireClaims(state),
@@ -241,6 +242,65 @@ const submitWork: WorkflowTool = {
     },
   },
 };
+
+/**
+ * The main agent's submit_work: commits it made itself (a repair of the checks, a change to protected paths) join the
+ * landing queue like a member's, so they are checked with everything else and land without the branch being moved
+ * under the queue. The call answers once they have joined, with the key of the item that follows them, by which
+ * expedite_work puts them first and withdraw_work takes them out. What the queue makes of them ends the item: it is
+ * completed when they land, and fails with the queue's answer when they are turned back, which the main agent is told.
+ */
+async function submitMain(ctx: KernelContext, state: WorkflowView, args: ToolArgs, change: <T>(apply: (state: WorkflowView) => T) => T): Promise<unknown> {
+  if (Object.keys(args).some(key => ![...CONTROL_ARGS, 'commit'].includes(key))) throw new Error('Unsupported submit_work option');
+  if (state.script?.readOnly) throw new Error('Work landing is disabled in read-only workflows');
+  active(ctx, state);
+  const commit = scriptText(args.commit, 'commit', 200).trim();
+  if (!ctx.host.submit) throw new Error('Landing is unavailable in this workflow');
+  const { workflowId } = state;
+  // The claim the engine holds once the queue has the commits, kept as long as the queue has them.
+  let engine: Record<string, unknown> | undefined;
+  const controller = new AbortController();
+  const timer = setInterval(() => {
+    try { if (engine) change(current => { active(ctx, current); holdSubmission(current, engine!, ctx.now()); }); } catch (error) { controller.abort(error); }
+  }, LAND_LEASE_MS / 4);
+  timer.unref();
+  const raise = (notice: string, halted: boolean) => {
+    try {
+      change(current => {
+        if (!current.events.some(event => event.kind === 'landing_attention' && !event.acknowledged && event.summary === notice)) pushEvent(current, { kind: 'landing_attention', summary: notice, ...(halted ? { subject: LANDING_HALTED } : {}) }, ctx.now);
+      });
+    } catch { /* nobody is left to say it through */ }
+  };
+  let answerWith!: (answer: unknown) => void, failWith!: (error: unknown) => void;
+  const answer = new Promise<unknown>((resolve, reject) => { answerWith = resolve; failWith = reject; });
+  const submitted = (info: { targetCommit: string; headCommit: string; commits: number }) => {
+    const taken = change(current => { active(ctx, current); return trackMainSubmission(current, ctx.now(), { targetCommit: info.targetCommit, headCommit: info.headCommit, commits: info.commits }); });
+    engine = taken.claim;
+    answerWith(taken.response);
+    return { key: (taken.response as { key: string }).key, member: MAIN_MEMBER };
+  };
+  void (async () => {
+    let report;
+    try { report = await ctx.host.submit!(ctx.store.workspaceView(state), { commit, submitted, noticed: raise }, controller.signal) as { status: string; headCommit?: string; commits?: number; reason?: string; notice?: string }; }
+    catch (error) {
+      // Before the queue had the commits this is the answer. After, the queue gave them up or was closed: the item
+      // fails with that, unless the service is closing (the restart hands them to the queue again).
+      if (!engine) failWith(error);
+      else if (!ctx.closed) try { change(current => returnSubmission(current, engine!, ctx.now(), { status: 'failed', reason: error instanceof Error ? error.message : String(error) })); } catch { /* ended meanwhile */ }
+      return;
+    }
+    finally { clearInterval(timer); }
+    const { notice, ...rest } = report;
+    if (notice) raise(notice, rest.status === 'halted');
+    // The branch has all of it already: nothing joined the queue.
+    if (!engine) { answerWith(rest); return; }
+    try {
+      if (rest.status === 'landed') change(current => completeSubmission(current, engine!, { headCommit: rest.headCommit, commits: rest.commits }, ctx.now()));
+      else change(current => returnSubmission(current, engine!, ctx.now(), { status: rest.status, reason: rest.reason, report: rest }));
+    } catch (error) { ctx.log.warn('workflow.landing.submission_unsettled', { workflowId, status: rest.status, error: error instanceof Error ? error.message : String(error) }); }
+  })();
+  return answer;
+}
 
 /**
  * Takes commits out of the landing queue before they land (withdraw_work): the member that submitted them found them

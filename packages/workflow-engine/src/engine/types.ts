@@ -883,6 +883,14 @@ export interface WorkflowHost extends WorkerExecutionPolicy {
     submitted?: (info: { targetRef: string; targetCommit: string; headCommit: string; commits: number; worktree: 'reset' | 'kept' }) => { key?: string; member?: string } | void;
     noticed?: (notice: string, halted: boolean) => void }, signal: AbortSignal): Promise<unknown>;
   /**
+   * Submits commits the main agent made to the landing queue: `commit` (an ID or a ref) with what it has that the
+   * landing branch has not, in a repository of the workflow. Resolves to a LandReport as `land` does; `submitted`
+   * and `noticed` are what `land` has. No worktree holds the commits, so nothing is rebased or prechecked first.
+   */
+  submit?(state: WorkspaceStateView, input: { commit: string;
+    submitted?: (info: { targetRef: string; targetCommit: string; headCommit: string; commits: number; worktree: 'reset' | 'kept' }) => { key?: string; member?: string } | void;
+    noticed?: (notice: string, halted: boolean) => void }, signal: AbortSignal): Promise<unknown>;
+  /**
    * Hands submissions to the landing queue again that were with it when the bridge stopped, each as the claim of its
    * item kept it (LandResume, workspace-types.ts). Resolves to a promise for each, in the order given, that resolves
    * to a LandReport as `land` does, and rejects for one the queue cannot take back.

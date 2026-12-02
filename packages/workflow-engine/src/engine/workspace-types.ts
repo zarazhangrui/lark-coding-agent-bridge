@@ -256,6 +256,9 @@ export interface LandingChange {
 /** What a submission is for and whose it is, as the ledger and the notices to the main agent name it. */
 export interface LandLabel { key?: string; member?: string }
 
+/** What stands where the ID of a worktree does for commits the main agent submitted, which no worktree holds. */
+export const MAIN_WORKSPACE = 'main';
+
 /**
  * A submission that was with the landing queue when its service stopped, as the workflow kept it with the claim of
  * its item: the commits `targetCommit..headCommit` of `workspace`, which joined the queue at `since`. `front` is who

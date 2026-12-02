@@ -10,6 +10,7 @@ import { largeCheckout, writeCheckout, type CheckoutGit } from './workspace-chec
 import { nodeProcesses, records, workspaceCommand, type CommandOutput, type CommandResult } from './workspace-process';
 import { WsfsMounts, type WsfsOwner } from './workspace-wsfs';
 import type { WorkflowProcesses } from './ports';
+import { MAIN_WORKSPACE } from './workspace-types';
 import type { LandingChange, LandingHead, LandingLive, LandingOverride, LandingRefusal, LandingRider, LandingTrain, LandingUse, LandingView, LandingWorktree, LandExpedite, LandLabel, LandPosition, LandReport, LandResume, LandSubmitted, LandWithdrawal, WorkspaceApproval, WorkspaceBinding, WorkspaceChange, WorkspaceChecks, WorkspaceCommands, WorkspaceContext, WorkspaceIntegration, WorkspaceLanding } from './workspace-types';
 import type { WorkflowRoot } from './types';
 
@@ -115,7 +116,23 @@ interface Candidate { ws: WorkspaceBinding; base: string; head: string; commits:
    * the branch had moved under it. They ride the next train without the rest, so one run of the checks on the branch
    * as it is now lands them.
    */
-  proven?: object }
+  proven?: object;
+  /**
+   * No worktree ran the precheck on it: the commits are the main agent's (see `submit`). A train that carries it
+   * runs the precheck before its checks, as it does on outside commits before it takes them (`vet`).
+   */
+  unchecked?: true }
+/**
+ * Says so when a precheck could not run at all. The wrapper's 97 (no slot) and 75 (configure) exits say that: the
+ * commits were never judged, and are submitted again rather than reworked. Its marker keeps a content red that ends
+ * in those codes out.
+ */
+function precheckBlocked(commands: WorkspaceChecks['commands']): string | undefined {
+  const blocked = commands.find(result => (result.code === 97 || result.code === 75) && `${result.stdout}\n${result.stderr}`.includes('PRECHECK-INFRA-BLOCKED'));
+  return blocked && `The precheck could not run (exit ${blocked.code}: infrastructure, not the commits); retry the same submission once the precheck is free`;
+}
+/** What the ledger and the landing say a submission is from: its worktree, or the main agent. */
+const origin = (candidate: Candidate) => candidate.unchecked ? MAIN_WORKSPACE : candidate.ws.id;
 /** A Git command that failed. In a train's worktree that is the train's trouble, not that of the submissions it carries. */
 class GitFailure extends Error {}
 /**
@@ -1236,11 +1253,8 @@ export class WorkflowWorkspaces {
       if (at !== head) { await this.reset(ws, head, signal); at = head; }
       const commands = tail(await this.run(ws.path, landing.precheck, signal, ctx.state.deadlineAt));
       const failed = { status: 'check_failed' as const, targetRef, targetCommit, headCommit: head, commands };
-      // The wrapper's 97 (no slot) and 75 (configure) exits say it could not run at all: the commits were never judged,
-      // and the member must retry rather than rework them. Its marker keeps a content red that ends in those codes out.
-      const blocked = commands.find(result => (result.code === 97 || result.code === 75)
-        && `${result.stdout}\n${result.stderr}`.includes('PRECHECK-INFRA-BLOCKED'));
-      if (blocked) return { ...failed, reason: `The precheck could not run (exit ${blocked.code}: infrastructure, not the commits); retry the same submission once the precheck is free` };
+      const blocked = precheckBlocked(commands);
+      if (blocked) return { ...failed, reason: blocked };
       if (commands.length !== landing.precheck.length || commands.some(result => result.code)) return failed;
       const after = await this.clean(ws, signal).catch((error: Error) => error.message);
       if (typeof after === 'string') return { ...failed, reason: after };
@@ -1312,6 +1326,63 @@ export class WorkflowWorkspaces {
   }
 
   /**
+   * Takes commits of the main agent into the landing queue (its submit_work): `commit` with what it has that the
+   * landing branch has not, in a repository of the workflow. They wait, are checked and land like a member's. No
+   * worktree holds them, so nothing is rebased or prechecked first: a train stacks them on the branch, says so when
+   * they do not apply, and runs the precheck with its checks (`Candidate.unchecked`). Paths that are protected from
+   * the members' worktrees are the main agent's to change. `submitted` and `noticed` are what `LandInput` has.
+   */
+  submit(ctx: WorkspaceContext, input: Pick<LandInput, 'submitted' | 'noticed'> & { commit: string }): Promise<LandReport> {
+    if (this.closed) return Promise.reject(new Error('Workspace service is closed'));
+    const pending = this.submitInner({ ...ctx, signal: AbortSignal.any([ctx.signal, this.stopping.signal]) }, input);
+    this.pending.add(pending);
+    void pending.finally(() => this.pending.delete(pending)).catch(() => {});
+    return pending;
+  }
+
+  private async submitInner(ctx: WorkspaceContext, input: Pick<LandInput, 'submitted' | 'noticed'> & { commit: string }): Promise<LandReport> {
+    const workflow = ctx.state.workflowId, { signal } = ctx;
+    const landing = this.landing(workflow);
+    if (!landing) throw new Error('Landing is not configured; the script calls configureLanding first');
+    if (!/^[\w./@^~{}-]{1,200}$/.test(input.commit) || input.commit.startsWith('-')) throw new Error('commit is a commit ID or a ref of the repository');
+    const holding = await this.holding(workflow, ctx.state.root, input.commit, signal);
+    if (!holding) throw new Error(`No repository of this workflow has the commit ${input.commit}: it must be in the repository the members' worktrees are of`);
+    const { ws, head } = holding, { targetRef } = landing;
+    const branch = await this.refHead(ws.repository, targetRef, signal) ?? ws.baseCommit;
+    if (!(await this.git(ws.repository, ['merge-base', '--is-ancestor', head, branch], signal, true)).code) return { status: 'landed', targetRef, headCommit: branch, commits: 0 };
+    const base = (await this.git(ws.repository, ['merge-base', branch, head], signal, true)).stdout.trim();
+    if (!SHA.test(base)) throw new Error(`The commit ${head} shares no history with the landing branch ${targetRef}`);
+    const train = this.trains.get(this.trainKey(ws));
+    const queued = [...train?.queue ?? [], ...train?.current?.batch ?? []].find(candidate => !candidate.settled && candidate.head === head);
+    if (queued) throw new Error(`The landing queue holds the commits up to ${head} already${queued.label?.key ? ` (work item "${queued.label.key}")` : ''}`);
+    const commits = Number((await this.git(ws.repository, ['rev-list', '--count', `${base}..${head}`], signal)).stdout.trim());
+    await this.git(ws.repository, ['update-ref', this.workRef(ws, head), head], signal);
+    signal.throwIfAborted();
+    let label: LandLabel | undefined;
+    try { label = input.submitted?.({ targetRef, targetCommit: base, headCommit: head, commits, worktree: 'kept' }) || undefined; }
+    catch (error) {
+      // Nobody answers for the commits: the queue does not take them.
+      await this.git(ws.repository, ['update-ref', '-d', this.workRef(ws, head)], new AbortController().signal, true).catch(() => {});
+      throw error;
+    }
+    const boarded = this.board({ ws, base, head, commits, ctx, unchecked: true, ...(input.noticed ? { noticed: input.noticed } : {}), ...(label ? { label } : {}) });
+    void boarded.catch(() => {});
+    return boarded;
+  }
+
+  /**
+   * The repository of the workflow that has `commit`, with the commit's ID. A worktree of the repository stands for
+   * it, as it does where the landing is configured: the queue only asks it which repository and which train.
+   */
+  private async holding(workflow: string, root: WorkflowRoot, commit: string, signal: AbortSignal): Promise<{ ws: WorkspaceBinding; head: string } | undefined> {
+    for (const ws of this.landingRepositories(workflow, root)) {
+      const found = await this.git(ws.repository, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], signal, true);
+      if (!found.code && SHA.test(found.stdout.trim())) return { ws, head: found.stdout.trim() };
+    }
+    return undefined;
+  }
+
+  /**
    * Takes back the submissions of a workflow that were with the queue when its service stopped (see `LandResume`). The
    * queue is held in memory, so a restart empties it; the commits of each submission are still under the ref they
    * joined it by, and the workflow kept with each claim what the queue needs to carry them again. They join in the
@@ -1326,10 +1397,14 @@ export class WorkflowWorkspaces {
     const workflow = state.workflowId, digest = workflowDigest(state.root), { signal } = this.stopping;
     const answers = inputs.map(() => { let settle!: { resolve(report: LandReport): void; reject(error: unknown): void }; return { promise: new Promise<LandReport>((resolve, reject) => { settle = { resolve, reject }; }), settle }; });
     const taking = (async () => {
-      const found = inputs.map(input => {
-        try { const ws = this.value<WorkspaceBinding>(input.workspace, workflow, 'workspace'); return ws.kind === 'task' && ws.rootDigest === digest ? ws : undefined; }
+      const found = await Promise.all(inputs.map(async input => {
+        try {
+          // The main agent's commits are of no worktree: the repository that has them says which train is theirs.
+          if (input.workspace === MAIN_WORKSPACE) return (await this.holding(workflow, state.root, input.headCommit, signal))?.ws;
+          const ws = this.value<WorkspaceBinding>(input.workspace, workflow, 'workspace'); return ws.kind === 'task' && ws.rootDigest === digest ? ws : undefined;
+        }
         catch { return undefined; }
-      });
+      }));
       // One listing per repository: a queue holds hundreds of submissions, and a command for each would take minutes.
       const kept = new Map<string, Set<string>>();
       for (const ws of found) {
@@ -1353,12 +1428,12 @@ export class WorkflowWorkspaces {
       // All of them board before a train takes its first batch, which it does once this has run.
       for (const at of order) {
         const input = inputs[at]!, ws = found[at], { settle } = answers[at]!;
-        if (!ws) { settle.reject(new Error(`Worktree ${input.workspace} is not a task worktree of this workflow any more`)); continue; }
+        if (!ws) { settle.reject(new Error(input.workspace === MAIN_WORKSPACE ? `No repository of this workflow has the submitted commits ${input.targetCommit}..${input.headCommit} any more` : `Worktree ${input.workspace} is not a task worktree of this workflow any more`)); continue; }
         if (!kept.get(ws.repository)!.has(input.headCommit)) { settle.reject(new Error(`The submitted commits ${input.targetCommit}..${input.headCommit} are not in ${ws.repository} any more`)); continue; }
         if (input.signal.aborted) { settle.reject(input.signal.reason); continue; }
         const label: LandLabel = { ...(input.key ? { key: input.key } : {}), ...(input.member ? { member: input.member } : {}) };
         this.board({ ws, base: input.targetCommit, head: input.headCommit, commits: input.commits, ctx: { state, signal: AbortSignal.any([input.signal, signal]) },
-          ...(input.noticed ? { noticed: input.noticed } : {}), ...(label.key || label.member ? { label } : {}),
+          ...(input.noticed ? { noticed: input.noticed } : {}), ...(label.key || label.member ? { label } : {}), ...(input.workspace === MAIN_WORKSPACE ? { unchecked: true as const } : {}),
           ...(input.front ? { front: { reason: input.front.reason, turn: turns.get(at)! } } : {}) }, input.since).then(settle.resolve, settle.reject);
         trains.add(this.trains.get(this.trainKey(ws))!);
       }
@@ -1725,7 +1800,7 @@ export class WorkflowWorkspaces {
   private async vet(landing: WorkspaceLanding, ws: WorkspaceBinding, path: string, known: LandingHead, current: string | null, deadlineAt: number, signal: AbortSignal): Promise<{ halt?: string; notice: string }> {
     const { targetRef } = landing;
     const stopped = (reason: string) => ({ halt: reason, notice: `落地已停止：落地分支 ${targetRef} 被队列外改动（队列上次落地在 ${short(known.head)}，现在是 ${short(current)}），不能自动接纳：${reason}。`
-      + '已在队列里的提交留在队列里等待，新的 submit_work 返回 halted，直到主 agent 处理。configure_landing 的 branch:"restore" 把分支恢复到队列上次落地的位置（外来提交保存在返回的 kept 引用下），branch:"adopt" 按现状接纳；查明来源，成员只应通过 submit_work 落地。' });
+      + '已在队列里的提交留在队列里等待，新的 submit_work 返回 halted，直到主 agent 处理。configure_landing 的 branch:"restore" 把分支恢复到队列上次落地的位置（外来提交保存在返回的 kept 引用下），branch:"adopt" 按现状接纳；查明来源：成员只应通过 submit_work 落地，你自己的提交用 submit_work({commit}) 排进同一个队列。' });
     if (known.halt && known.halt.head === current) return stopped(known.halt.reason);
     const halt = (reason: string) => { this.putHead(ws, { targetRef, head: known.head, halt: { head: current, reason } }); return stopped(reason); };
     if (!current) return halt('the landing branch was deleted');
@@ -1742,7 +1817,7 @@ export class WorkflowWorkspaces {
     }
     const count = (await this.git(ws.repository, ['rev-list', '--count', `${known.head}..${current}`], signal)).stdout.trim();
     this.putHead(ws, { targetRef, head: current });
-    return { notice: `落地分支 ${targetRef} 有 ${count} 个提交未经 submit_work 进入（${short(known.head)}..${short(current)}）。它们接在队列上次落地的位置之后、没有改动受保护路径，并通过了落地检查，队列已接纳并继续落地。查明来源，成员只应通过 submit_work 落地。` };
+    return { notice: `落地分支 ${targetRef} 有 ${count} 个提交未经 submit_work 进入（${short(known.head)}..${short(current)}）。它们接在队列上次落地的位置之后、没有改动受保护路径，并通过了落地检查，队列已接纳并继续落地。查明来源：成员只应通过 submit_work 落地，你自己的提交用 submit_work({commit}) 排进同一个队列。` };
   }
 
   /**
@@ -1830,8 +1905,14 @@ export class WorkflowWorkspaces {
       };
       try {
         // A withdrawal stops the commands that run; what Git does around them is left to finish.
-        const commands = tail(await this.run(path, landing.commands, AbortSignal.any([signal, run.stop.signal]), deadlineAt));
-        if (commands.length !== landing.commands.length || commands.some(result => result.code)) return noted({ commands });
+        // Commits no worktree prechecked pass the precheck here.
+        const checks = landing.precheck && stack.slice(0, count).some(candidate => candidate.unchecked) ? [...landing.precheck, ...landing.commands] : landing.commands;
+        const commands = tail(await this.run(path, checks, AbortSignal.any([signal, run.stop.signal]), deadlineAt));
+        if (commands.length !== checks.length || commands.some(result => result.code)) {
+          // The precheck ran here for commits no worktree prechecked; one that could not run says so, as it does there.
+          const blocked = checks === landing.commands ? undefined : precheckBlocked(commands);
+          return noted({ commands, ...(blocked ? { reason: blocked } : {}) });
+        }
         if ((await this.status(path, signal)).count) return noted({ commands, reason: 'Checks left uncommitted or untracked files in the worktree' });
         if (await this.revision(path, undefined, signal) !== commit) return noted({ commands, reason: 'Checks changed the worktree HEAD' });
       } catch (error) { noted(undefined, error); throw error; }
@@ -1876,7 +1957,7 @@ export class WorkflowWorkspaces {
     const landed = run.moved ? 0 : good, head = heads[landed]!;
     if (landed) {
       await this.takeBack(ws, targetRef, signal);
-      const those = stack.slice(0, landed), from = those.slice(0, 16).map(candidate => candidate.ws.id.slice(0, 8)).join(',');
+      const those = stack.slice(0, landed), from = those.slice(0, 16).map(candidate => origin(candidate).slice(0, 8)).join(',');
       await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${landed} submission(s), ${those.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${landed > 16 ? ',…' : ''}`, signal);
       run.head = head;
     }
@@ -2016,7 +2097,7 @@ export class WorkflowWorkspaces {
       const any = (run?.batch[0] ?? train?.queue[0])?.ws;
       const workflow = any?.workflowId ?? known?.workflow, repository = any?.repository ?? known?.repository;
       if (!workflow || !repository) return;
-      const rider = (candidate: Candidate): LandingRider => ({ ...candidate.label, workspace: candidate.ws.id, headCommit: candidate.head, commits: candidate.commits, since: candidate.queued,
+      const rider = (candidate: Candidate): LandingRider => ({ ...candidate.label, workspace: origin(candidate), headCommit: candidate.head, commits: candidate.commits, since: candidate.queued,
         ...(candidate.front === undefined ? {} : { front: candidate.front.reason }) });
       const live: Omit<LandingLive, 'at'> = { repository, waiting: (train?.queue ?? []).map(rider),
         ...(run ? { train: { since: run.since, step: run.step, ...(run.base === undefined ? {} : { base: run.base }),
@@ -2041,7 +2122,7 @@ export class WorkflowWorkspaces {
     try {
       const { ws } = run.batch[0]!;
       const train: LandingTrain & { checked?: string } = { repository: ws.repository, since: run.since, ms: Date.now() - run.since, base: run.base ?? null, ...(run.head ? { head: run.head } : {}),
-        submissions: run.batch.map(candidate => ({ ...candidate.label, workspace: candidate.ws.id, headCommit: candidate.head, commits: candidate.commits, outcome: candidate.settled ? candidate.outcome ?? 'failed' : 'next',
+        submissions: run.batch.map(candidate => ({ ...candidate.label, workspace: origin(candidate), headCommit: candidate.head, commits: candidate.commits, outcome: candidate.settled ? candidate.outcome ?? 'failed' : 'next',
           ...(candidate.front === undefined ? {} : { front: candidate.front.reason }) })),
         checks: run.probes, outcome, ...(error === undefined ? {} : { error: (error instanceof Error ? error.message : String(error)).slice(0, 600) }),
         ...(run.checked ? { checked: run.checked } : {}) };

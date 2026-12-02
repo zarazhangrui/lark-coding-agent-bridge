@@ -169,6 +169,11 @@ export class WorkflowRuntime {
         signal.throwIfAborted();
         return this.workspaceManager().land({ state, signal }, input);
       },
+      submit: async (state, input, signal) => {
+        await this.workspacePolicy(state.root);
+        signal.throwIfAborted();
+        return this.workspaceManager().submit({ state, signal }, input);
+      },
       position: async (state, input, signal) => {
         await this.workspacePolicy(state.root);
         signal.throwIfAborted();

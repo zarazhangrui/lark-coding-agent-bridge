@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { workflowDigest } from './digest';
 import { tellMember } from './durable-agents';
 import { byId } from './evolve';
-import { archivedRecord, workItemByKey, workOperationByKey } from './kernel-state';
+import { archivedRecord, pushEvent, workItemByKey, workOperationByKey } from './kernel-state';
 import { emit, recordsOf } from './kernel-store';
 import { WORK_FLOW_SLOT_MS, WORK_FLOW_SLOTS, WORK_MAX_BYTES, WORK_MAX_CLAIMS, WORK_MAX_ITEMS, WORK_MAX_OPERATIONS } from './limits';
 import { boundedInteger, scriptText } from './script-contract';
 import { matchFields, SEARCH_ARCHIVE_ROWS, searchTerms, searchText, storedTerms } from './search';
 import { consumes, MEMBER_NAME, memberQueue, queueControl, queueName, queueNames } from './work-routing';
 import type { Immutable, TaskView, WorkClaim, WorkflowView, WorkflowWorkItem, WorkLandingReturn } from './types';
+import { MAIN_WORKSPACE } from './workspace-types';
 
 type ItemView = Immutable<WorkflowWorkItem>;
 type ClaimView = Immutable<WorkClaim>;
@@ -851,13 +852,17 @@ function clipped(report: unknown): unknown {
 function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { status: string; reason?: string; report?: unknown }): void {
   const { targetCommit, headCommit } = claim.landing!, commits = `${targetCommit}..${headCommit}`;
   const item = itemById(state, claim.itemId), member = state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
-  const reason = back.reason?.trim().slice(0, 2000);
+  // The main agent's commits are in no worktree an item could go back to: its item ends here, and it is told.
+  const mains = claim.agentId === MAIN_SUBMITTER;
+  // What is said of a lost submission tells a member where its commits are; the main agent has them where it made them.
+  const reason = (mains && back.reason === SUBMISSION_LOST ? SUBMISSION_LOST.slice(0, SUBMISSION_LOST.indexOf(' The commits are untouched')) : back.reason)?.trim().slice(0, 2000);
   // Only a train's answer to commits it could not land says anything about the head: a withdrawal or a loss does not,
   // and starts the count over.
   const failed = back.status === 'conflict' || back.status === 'check_failed';
   const previous = item.landing;
   const attempts = failed ? (previous?.headCommit === headCommit ? (previous.attempts ?? 1) + 1 : 1) : undefined;
-  const returnedAgain = attempts !== undefined && attempts >= TURNED_BACK_LIMIT;
+  // The main agent's item ends with the first answer, so it has no third one.
+  const returnedAgain = !mains && attempts !== undefined && attempts >= TURNED_BACK_LIMIT;
   const returned: WorkLandingReturn = { at: now, status: returnedAgain ? 'returned' : back.status, ...(reason ? { reason } : {}), commits,
     ...(attempts === undefined ? {} : { headCommit, attempts }), ...(returnedAgain ? { last: back.status } : {}),
     ...(back.report === undefined ? {} : { report: clipped(back.report) }) };
@@ -868,11 +873,13 @@ function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { st
     // No assignee: once the time to come back has passed, the item is the queue's again rather than this member's alone.
     emit(state, { type: 'work_updated', itemId: item.id, assignee: null, landing: returned, at: now });
   } else {
-    endClaim(state, claim, now, 'released', `The landing queue turned back the commits ${commits} (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}`, true);
+    endClaim(state, claim, now, mains ? 'failed' : 'released', `The landing queue turned back the commits ${commits} (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}`, !mains);
     // After the claim has ended: the item moved, and did not come round with nothing done.
     emit(state, { type: 'work_updated', itemId: item.id, ...(member ? { assignee: member } : {}), landing: returned, at: now });
   }
   capacity(state, returned);
+  if (mains) pushEvent(state, { kind: 'landing_attention', summary: `你用 submit_work 提交的 ${commits}（工作项 "${item.key}"）被落地队列退回（${back.status}）${reason ? '：' + reason.split('\n')[0]!.slice(0, 300) : ''}。`
+    + `work_status({key:"${item.key}"}) 的 landing 里有队列的完整答复；这些提交还在你做出它们的地方，处理后重新 submit_work。` }, () => now);
   if (member && (item.status === 'pending' || returnedAgain)) tellMember(state, member, returnedAgain
     ? `The landing queue returned the commits you submitted for work item "${item.key}" (${back.status}) three times in a row without landing them. `
       + `The item stays yours, but it is out of the landing queue: rebase it onto the landing branch or change what it does before submitting again; the same head will not be taken a fourth time. `
@@ -882,6 +889,10 @@ function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { st
 }
 
 /** What a submission is answered once the landing queue holds it, and the claim the engine holds for it from then on. */
+/** The agent the claim of a submission names when the commits are the main agent's (see `trackMainSubmission`). */
+const MAIN_SUBMITTER = 'main';
+/** What the landing queue's ledger calls the main agent, where it names the member a submission is of. */
+export const MAIN_MEMBER = 'main agent';
 interface Submitted { response: unknown; claim: Record<string, unknown> }
 /** The commits a member handed to the landing queue, and what the claim keeps beside them for a restart (see `WorkClaim.landing`). */
 type SubmittedCommits = Pick<NonNullable<WorkClaim['landing']>, 'targetCommit' | 'headCommit' | 'commits'>;
@@ -932,31 +943,57 @@ export function submitClaim(state: WorkflowView, task: TaskView, attemptId: stri
 export function trackSubmission(state: WorkflowView, task: TaskView, attemptId: string, operationId: unknown, now: number,
   landing: SubmittedCommits, worktree: string, kept: SubmissionKept = {}): Submitted {
   const operation = scriptText(operationId, 'operationId', 160);
+  if ((state.workQueue?.operations ?? []).length >= WORK_MAX_OPERATIONS) throw new Error('Work operation limit reached');
+  const member = state.agents?.find(agent => agent.agentId === task.agentId)?.key;
+  // A task that is no persistent member has no agent: the claim names the task, and an item that comes back is anyone's.
+  const { item, claim } = follow(state, { agentId: task.agentId ?? `task:${task.taskId}`, taskId: task.taskId, attemptId, ...(member ? { member } : {}) }, now, landing, kept, {
+    stem: `submitted-${landing.headCommit.slice(0, 12)}`, title: `Commits ${landing.targetCommit}..${landing.headCommit} that ${member ?? 'a task'} submitted for no work item`,
+    note: 'Added by submit_work to follow these commits through the landing queue. It is completed when they land.' });
+  const response = { status: 'submitted', itemId: item.id, key: item.key, ...landing, worktree };
+  emit(state, { type: 'work_operation_recorded', operation: { key: `${task.taskId}:${attemptId}:${operation}`, digest: workflowDigest({ method: 'submit_work', headCommit: landing.headCommit }), response } });
+  capacity(state, item, response);
+  return { response, claim: { claimId: claim.id, generation: claim.generation } };
+}
+
+/**
+ * Follows commits the main agent submitted (its submit_work) through the landing queue: an item of their own, whose
+ * claim names the main agent and is the engine's to hold while the queue has them. No worktree and no member is
+ * theirs, so what the queue answers ends the item either way: it is completed when they land, and fails with what
+ * the queue said when it turns them back (`turnBack`), which the main agent is told.
+ */
+export function trackMainSubmission(state: WorkflowView, now: number, landing: SubmittedCommits): Submitted {
+  const { item, claim } = follow(state, { agentId: MAIN_SUBMITTER, taskId: MAIN_SUBMITTER, attemptId: MAIN_SUBMITTER }, now, landing, { workspace: MAIN_WORKSPACE }, {
+    stem: `main-${landing.headCommit.slice(0, 12)}`, title: `Commits ${landing.targetCommit}..${landing.headCommit} that the main agent submitted`,
+    note: 'Added by submit_work to follow these commits of the main agent through the landing queue. It is completed when they land, and fails with what the queue answered when it turns them back.' });
+  const response = { status: 'submitted', itemId: item.id, key: item.key, ...landing };
+  capacity(state, item, response);
+  return { response, claim: { claimId: claim.id, generation: claim.generation } };
+}
+
+/**
+ * Adds the item that follows commits nobody holds an item for, with the claim of whoever submitted them, which the
+ * landing queue has from the start.
+ */
+function follow(state: WorkflowView, by: { agentId: string; taskId: string; attemptId: string; member?: string }, now: number, landing: SubmittedCommits, kept: SubmissionKept,
+  named: { stem: string; title: string; note: string }): { item: WorkflowWorkItem; claim: WorkClaim } {
   const work = state.workQueue;
-  if ((work?.operations ?? []).length >= WORK_MAX_OPERATIONS) throw new Error('Work operation limit reached');
   if ((work?.items ?? []).length >= WORK_MAX_ITEMS) throw new Error('Work item limit reached');
   if ((work?.claims ?? []).length >= WORK_MAX_CLAIMS) throw new Error('Work claim history limit reached');
-  const member = state.agents?.find(agent => agent.agentId === task.agentId)?.key;
+  const { member } = by, { title } = named;
   const name = memberQueue(state, member) ?? 'default';
   openQueue(state, name);
-  const commits = `${landing.targetCommit}..${landing.headCommit}`, stem = `submitted-${landing.headCommit.slice(0, 12)}`;
-  let key = stem;
-  for (let again = 2; workItemByKey(state, key); again++) key = `${stem}-${again}`;
-  const title = `Commits ${commits} that ${member ?? 'a task'} submitted for no work item`;
-  const input = { commits, count: landing.commits, note: 'Added by submit_work to follow these commits through the landing queue. It is completed when they land.' };
+  let key = named.stem;
+  for (let again = 2; workItemByKey(state, key); again++) key = `${named.stem}-${again}`;
+  const input = { commits: `${landing.targetCommit}..${landing.headCommit}`, count: landing.commits, note: named.note };
   const item: WorkflowWorkItem = { id: randomUUID(), key, title, ...(member ? { by: member } : {}), input, digest: workflowDigest({ key, title, input }), maxAttempts: 3, resources: [],
     ...(name !== 'default' ? { queue: name } : {}), ...(member ? { assignee: member } : {}), generation: 0, status: 'pending', progress: { version: 0, state: null }, createdAt: now, updatedAt: now };
   emit(state, { type: 'work_enqueued', item });
   const leaseUntil = Math.min(now + SUBMITTED_LEASE_MS, state.deadlineAt);
-  // A task that is no persistent member has no agent: the claim names the task, and an item that comes back is anyone's.
-  const claim: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: task.agentId ?? `task:${task.taskId}`, taskId: task.taskId, attemptId, generation: 1, progress: 0, leaseUntil, status: 'active', createdAt: now };
+  const claim: WorkClaim = { id: randomUUID(), itemId: item.id, agentId: by.agentId, taskId: by.taskId, attemptId: by.attemptId, generation: 1, progress: 0, leaseUntil, status: 'active', createdAt: now };
   emit(state, { type: 'work_claimed', claim });
   emit(state, { type: 'claim_submitted', claimId: claim.id, landing: { since: now, ...landing, ...(kept.workspace ? { workspace: kept.workspace } : {}) } });
   emit(state, { type: 'claim_renewed', claimId: claim.id, leaseUntil });
-  const response = { status: 'submitted', itemId: item.id, key, ...landing, worktree };
-  emit(state, { type: 'work_operation_recorded', operation: { key: `${task.taskId}:${attemptId}:${operation}`, digest: workflowDigest({ method: 'submit_work', headCommit: landing.headCommit }), response } });
-  capacity(state, item, response);
-  return { response, claim: { claimId: claim.id, generation: claim.generation } };
+  return { item, claim };
 }
 
 /** The item a task is at work on, and its claim: the one it holds that is not with the landing queue. */
@@ -1045,7 +1082,7 @@ export function keptSubmissions(state: WorkflowView): KeptSubmission[] {
   return (state.workQueue?.claims.filter(claim => claim.status === 'active' && claim.landing) ?? [])
     .sort((a, b) => a.landing!.since - b.landing!.since)
     .map(claim => {
-      const member = state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
+      const member = claim.agentId === MAIN_SUBMITTER ? MAIN_MEMBER : state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
       // A submission made before the claim kept the worktree names the task that made it, which ran in that worktree.
       const workspace = claim.landing!.workspace ?? state.tasks.find(task => task.taskId === claim.taskId)?.workspaceId;
       return { claim: { claimId: claim.id, generation: claim.generation }, key: itemById(state, claim.itemId).key, ...(member ? { member } : {}), ...(workspace ? { workspace } : {}), landing: claim.landing! };

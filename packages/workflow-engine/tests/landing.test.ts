@@ -1808,15 +1808,130 @@ describe('handing commits to the landing queue', () => {
   }, 60_000);
 });
 
+describe('commits the main agent submits', () => {
+  /** A commit of the main agent in the repository, on a branch of its own that starts at `from`. */
+  const authored = async (h: Awaited<ReturnType<typeof fixture>>, file: string, content: string, from: string) => {
+    const tree = join(h.dir, 'main-' + randomUUID());
+    await git(h.repo, 'worktree', 'add', '-q', '--detach', tree, from);
+    await mkdir(join(tree, file, '..'), { recursive: true });
+    await writeFile(join(tree, file), content); await git(tree, 'add', '.'); await git(tree, 'commit', '-q', '-m', file);
+    return git(tree, 'rev-parse', 'HEAD');
+  };
+  const submit = (h: Awaited<ReturnType<typeof fixture>>, commit: string, name = 'main-item') => h.manager.submit(h.ctx, { commit, submitted: () => ({ key: name, member: 'main agent' }) });
+
+  it('lands them through the queue with the members\' commits, as they are when nothing landed since', async () => {
+    const h = await fixture();
+    const target = (await h.configure([h.logged('', true)])).targetRef;
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    const fix = await authored(h, 'fix.txt', 'fixed\n', h.base);
+    await writeFile(h.gate, '');
+    // Nothing has landed: the commit goes on as it is.
+    expect(await submit(h, fix)).toMatchObject({ status: 'landed', headCommit: fix, commits: 1 });
+    expect(await git(h.repo, 'rev-parse', target)).toBe(fix);
+    // One made on the old branch head rides a train with a member's commits and is stacked on them.
+    const late = await authored(h, 'late.txt', 'late\n', h.base);
+    const [, mine, theirs] = await queued(h, await (async () => { const blocker = await h.member('blocker'); await blocker.commit('blocker.txt', 'x\n'); return blocker; })(),
+      [a, { land: () => submit(h, late, 'main-late') }]);
+    expect(mine).toMatchObject({ status: 'landed' });
+    expect(theirs).toMatchObject({ status: 'landed', commits: 1 });
+    expect((await git(h.repo, 'log', '--format=%s', '--reverse', `${h.base}..${target}`)).split('\n')).toEqual(['fix.txt', 'blocker.txt', 'a.txt', 'late.txt']);
+    // The ledger says whose they are: no worktree, and the item that follows them.
+    const carried = (await h.trains()).flatMap(train => train.submissions).filter(entry => entry.member === 'main agent');
+    expect(carried.map(entry => ({ key: entry.key, workspace: entry.workspace, outcome: entry.outcome }))).toEqual([
+      { key: 'main-late', workspace: 'main', outcome: 'landed' }, { key: 'main-item', workspace: 'main', outcome: 'landed' }]);
+    // What the branch has already is answered at once, and joins nothing.
+    expect(await submit(h, fix)).toMatchObject({ status: 'landed', commits: 0 });
+    expect(await submit(h, 'refs/heads/main')).toMatchObject({ status: 'landed', commits: 0 });
+  }, 60_000);
+
+  it('changes paths that are protected from the members, and passes the precheck on the train', async () => {
+    const h = await fixture();
+    const prechecked = join(h.dir, 'prechecked.log');
+    const precheck = node(`const fs=require('fs');fs.appendFileSync(${JSON.stringify(prechecked)},'x\\n');if(fs.existsSync('forbidden.txt'))process.exit(3)`);
+    const target = (await h.configure([h.logged()], { precheck: [precheck], protect: [{ paths: ['guard'] }] })).targetRef;
+    const ran = async () => (await readFile(prechecked, 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
+    const a = await h.member('a'); await mkdir(join(a.ws.path, 'guard')); await a.commit('guard/rule.txt', 'mine\n');
+    expect(await a.land()).toMatchObject({ status: 'rejected' });
+    const before = await ran();
+    expect(await submit(h, await authored(h, 'guard/rule.txt', 'the rule\n', h.base))).toMatchObject({ status: 'landed', commits: 1 });
+    // No worktree ran the precheck on the commit: the train did, once, before its checks.
+    expect(await ran()).toBe(before + 1);
+    // What fails the precheck there is turned back like anything that fails the checks, and the branch stays.
+    const tip = await git(h.repo, 'rev-parse', target);
+    const report = await submit(h, await authored(h, 'forbidden.txt', 'x\n', tip), 'main-bad');
+    expect(report).toMatchObject({ status: 'check_failed' });
+    expect((report as { commands: Array<{ code: number }> }).commands.some(result => result.code === 3)).toBe(true);
+    expect(await git(h.repo, 'rev-parse', target)).toBe(tip);
+    // A precheck that could not run there says so, as it does in a member's worktree: the commit was not judged.
+    await h.configure([h.logged()], { precheck: [node(`if(require('fs').existsSync('busy.txt')){console.log('PRECHECK-INFRA-BLOCKED reason=no-slot');process.exit(97)}`)], protect: [{ paths: ['guard'] }] });
+    expect(await submit(h, await authored(h, 'busy.txt', 'x\n', tip), 'main-busy')).toMatchObject({ status: 'check_failed', reason: expect.stringContaining('The precheck could not run (exit 97') });
+    await h.configure([h.logged()], { precheck: [precheck], protect: [{ paths: ['guard'] }] });
+    // A member's commits ride without it: its worktree ran the precheck, once.
+    const b = await h.member('b'); await b.commit('b.txt', 'b\n');
+    const then = await ran();
+    expect(await b.land()).toMatchObject({ status: 'landed' });
+    expect(await ran()).toBe(then + 1);
+  }, 60_000);
+
+  it('says what keeps commits out of the queue', async () => {
+    const h = await fixture();
+    await h.configure([h.logged('', true)]);
+    await expect(submit(h, '0'.repeat(40))).rejects.toThrow('No repository of this workflow has the commit');
+    // A repository is known by the members' worktrees.
+    await h.member('a');
+    await expect(submit(h, '0'.repeat(40))).rejects.toThrow('No repository of this workflow has the commit');
+    await expect(submit(h, '--all')).rejects.toThrow('commit is a commit ID or a ref');
+    await expect(submit(h, 'a b')).rejects.toThrow('commit is a commit ID or a ref');
+    // Commits the queue holds are not taken twice.
+    const fix = await authored(h, 'fix.txt', 'fixed\n', h.base);
+    await rm(h.gate, { force: true });
+    const first = submit(h, fix);
+    await vi.waitFor(async () => expect(await h.runs()).toHaveLength(1), { timeout: 20_000, interval: 20 });
+    await expect(submit(h, fix, 'again')).rejects.toThrow('The landing queue holds the commits up to ' + fix + ' already (work item "main-item")');
+    await writeFile(h.gate, '');
+    expect(await first).toMatchObject({ status: 'landed' });
+    // One that does not apply to the branch is its own conflict.
+    const clash = await authored(h, 'fix.txt', 'otherwise\n', h.base);
+    expect(await submit(h, clash, 'main-clash')).toMatchObject({ status: 'conflict' });
+    // When nobody answers for them they do not join, and nothing is kept of them.
+    const orphan = await authored(h, 'orphan.txt', 'x\n', h.base);
+    await expect(h.manager.submit(h.ctx, { commit: orphan, submitted: () => { throw new Error('The workflow has ended'); } })).rejects.toThrow('The workflow has ended');
+    expect(await git(h.repo, 'for-each-ref', '--format=%(objectname)', `refs/bridge-workflow/${h.state.workflowId}/work/`)).not.toContain(orphan);
+  }, 60_000);
+
+  it('are taken back by a queue that outlives its service', async () => {
+    const h = await fixture();
+    await h.configure([h.logged('', true)]);
+    await h.member('a');
+    const fix = await authored(h, 'fix.txt', 'fixed\n', h.base);
+    await rm(h.gate, { force: true });
+    let joined: LandSubmitted | undefined;
+    const first = h.manager.submit(h.ctx, { commit: fix, submitted: info => { joined = info; return { key: 'main-item', member: 'main agent' }; } });
+    await vi.waitFor(async () => expect(await h.runs()).toHaveLength(1), { timeout: 20_000, interval: 20 });
+    const settled = Promise.allSettled([first]);
+    await h.manager.close();
+    expect((await settled)[0]!.status).toBe('rejected');
+    const next = new WorkflowWorkspaces(join(h.dir, 'workspaces.sqlite'), join(h.dir, 'worktrees'));
+    closes.push(() => next.close());
+    await writeFile(h.gate, '');
+    const resume = (headCommit: string): LandResume => ({ workspace: 'main', targetCommit: joined!.targetCommit, headCommit, commits: 1, since: 1000, key: 'main-item', member: 'main agent', signal: signal() });
+    const [report, gone] = await Promise.allSettled(next.reboard(h.state, [resume(fix), resume('1'.repeat(40))]));
+    expect(report).toMatchObject({ status: 'fulfilled', value: { status: 'landed', commits: 1 } });
+    expect(gone).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('No repository of this workflow has the submitted commits') } });
+    expect(await git(h.repo, 'rev-parse', joined!.targetRef)).toBe(fix);
+  }, 60_000);
+});
+
 describe('submit_work', () => {
   type Landed = { workspace: string; taskId: string; submitted?: (info: LandSubmitted) => { key?: string; member?: string } | void; noticed?: (notice: string, halted: boolean) => void };
   type Withdrawal = { headCommit: string; reason: string };
   type Placing = { workspace: string; taskId: string; commits?: string };
   type Placed = { worktree: 'tip' | 'commits' | 'kept'; headCommit: string; note?: string } | undefined;
   type Resumed = LandResume;
+  type Offered = { commit: string; submitted?: (info: LandSubmitted) => { key?: string; member?: string } | void; noticed?: (notice: string, halted: boolean) => void };
   function harness(land: (input: Landed, signal: AbortSignal) => Promise<unknown>, landing?: (input: Record<string, unknown>) => Promise<unknown>, path = ':memory:',
     withdraw?: (input: Withdrawal) => 'withdrawn' | 'landing' | 'absent', position?: (input: Placing) => Promise<Placed>, expedite?: (input: Withdrawal) => 'expedited' | 'landing' | 'absent',
-    reboard?: (inputs: Resumed[]) => Array<Promise<unknown>>) {
+    reboard?: (inputs: Resumed[]) => Array<Promise<unknown>>, submit?: (input: Offered, signal: AbortSignal) => Promise<unknown>) {
     let now = 1_000_000;
     const root: WorkflowRoot = { scopeId: 'submit-test', profile: 'default', agentKind: 'codex', cwdRealpath: '/workspace', policyFingerprint: 'policy', catalogBinding: 'root', modelSettings: {} };
     const requests: WorkflowWorkerRequest[] = [];
@@ -1826,6 +1941,7 @@ describe('submit_work', () => {
       ...(withdraw ? { withdraw: async (_state: unknown, input: Withdrawal) => withdraw(input) } : {}),
       ...(expedite ? { expedite: async (_state: unknown, input: Withdrawal) => expedite(input) } : {}),
       ...(reboard ? { reboard: async (_state: unknown, inputs: Resumed[]) => reboard(inputs) } : {}),
+      ...(submit ? { submit: async (_state: unknown, input: Offered, signal: AbortSignal) => submit(input, signal) } : {}),
       ...(position ? { position: async (_state: unknown, input: Placing) => position(input) } : {}),
       execute: async request => { requests.push(request); request.onRun('run-' + request.attemptId); request.onSession('native');
         return new Promise<WorkflowWorkerResult>(resolve => { finishers.push(resolve); request.signal.addEventListener('abort', () => resolve({ status: 'stopped' }), { once: true }); }); } }, () => now);
@@ -2488,6 +2604,121 @@ describe('submit_work', () => {
     await expect(h.send(second, 'submit_work', { extra: 1 })).rejects.toThrow('Unsupported');
     expect(land).not.toHaveBeenCalled();
   });
+
+  describe('commits of the main agent', () => {
+    const main = { kind: 'main' as const, scopeId: 'submit-test' };
+    const head = 'b'.repeat(40), key = 'main-' + 'b'.repeat(12);
+    /** A landing queue that is offered the main agent's commits and answers when the test says so. */
+    function offered(path?: string, reboard?: (inputs: Resumed[]) => Array<Promise<unknown>>) {
+      const offers: Offered[] = [], answers: Array<{ resolve(report: unknown): void; reject(error: unknown): void }> = [], expedited: Withdrawal[] = [];
+      const h = harness(async () => ({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'abc', commits: 0 }), undefined, path, undefined, undefined,
+        input => { expedited.push(input); return 'expedited'; }, reboard, input => { offers.push(input); return new Promise((resolve, reject) => { answers.push({ resolve, reject }); }); });
+      const item = (named = key) => h.state().workQueue!.items.find(item => item.key === named);
+      /** The main agent submits `commit`; the queue takes it as the commits `aaa..head`. */
+      const submit = async (commit = 'fix') => {
+        const pending = h.kernel.call(main, 'submit_work', { commit });
+        const at = offers.length;
+        await vi.waitFor(() => expect(offers).toHaveLength(at + 1));
+        const label = offers[at]!.submitted!({ targetRef: 'refs/heads/x', targetCommit: 'aaa', headCommit: head, commits: 2, worktree: 'kept' });
+        return { answer: await pending, label };
+      };
+      return { ...h, offers, answers, expedited, item, submit };
+    }
+
+    it('joins the queue as an item of its own, which no member is handed, and is completed when the commits land', async () => {
+      const h = offered();
+      const request = await h.start('ws-1');
+      const { answer, label } = await h.submit();
+      expect(h.offers[0]!.commit).toBe('fix');
+      expect(answer).toEqual({ status: 'submitted', itemId: h.item()!.id, key, targetCommit: 'aaa', headCommit: head, commits: 2 });
+      // What the queue calls the commits in its ledger.
+      expect(label).toEqual({ key, member: 'main agent' });
+      expect(h.item()).toMatchObject({ status: 'claimed', title: `Commits aaa..${head} that the main agent submitted` });
+      expect(h.state().workQueue!.claims.at(-1)).toMatchObject({ status: 'active', agentId: 'main', landing: { targetCommit: 'aaa', headCommit: head, commits: 2, workspace: 'main' } });
+      // The item is the queue's: a member that asks for work is handed its own.
+      expect(await h.send(request, 'claim_work')).toMatchObject({ item: { key: 'bug-1' } });
+      // It is put first and taken out by its key, like any other.
+      expect(await h.kernel.call(main, 'expedite_work', { key, reason: 'the tip fails the build' })).toMatchObject({ status: 'expedited', key });
+      expect(h.expedited).toEqual([{ headCommit: head, reason: 'Put first by the main agent: the tip fails the build' }]);
+      // Time passes while the commits wait: the engine keeps the claim.
+      h.advance(300_000); await h.kernel.tick();
+      expect(h.item()).toMatchObject({ status: 'claimed' });
+      h.answers[0]!.resolve({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'ccc', commits: 2 });
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'completed', result: { headCommit: 'ccc', commits: 2 } }));
+      expect(h.state().events.filter(event => event.kind === 'landing_attention')).toEqual([]);
+    });
+
+    it('fails the item with what the queue answered when the commits are turned back, and tells the main agent', async () => {
+      const h = offered();
+      const request = await h.start('ws-1');
+      await h.submit();
+      h.answers[0]!.resolve({ status: 'check_failed', targetRef: 'refs/heads/x', targetCommit: 'aaa', headCommit: head, reason: 'tests failed\nsee the log', commands: [] });
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'failed', landing: { status: 'check_failed', reason: 'tests failed\nsee the log', commits: `aaa..${head}` } }));
+      const told = h.state().events.filter(event => event.kind === 'landing_attention');
+      expect(told).toHaveLength(1);
+      expect(told[0]!.summary).toContain(key);
+      expect(told[0]!.summary).toContain('check_failed');
+      expect(told[0]!.summary).toContain('tests failed');
+      // No worktree holds the commits, so no member is handed the item: the main agent submits what it repaired anew.
+      const grant = await h.send(request, 'claim_work') as { claimId: string; generation: number; item: { key: string } };
+      expect(grant.item.key).toBe('bug-1');
+      await h.send(request, 'complete_work', { claimId: grant.claimId, generation: grant.generation, result: 1 });
+      expect((await h.send(request, 'claim_work') as { item?: unknown } | null)?.item).toBeUndefined();
+      expect(h.item()).toMatchObject({ status: 'failed' });
+    });
+
+    it('fails the item as lost when the queue loses the commits, and says nothing of a worktree', async () => {
+      const h = offered();
+      await h.start('ws-1');
+      await h.submit();
+      // The queue never answers and stops renewing the lease, as one that went down with its service.
+      h.advance(601_000); await h.kernel.tick();
+      expect(h.item()).toMatchObject({ status: 'failed', landing: { status: 'lost', commits: `aaa..${head}` } });
+      const told = h.state().events.filter(event => event.kind === 'landing_attention').map(event => event.summary);
+      expect(told).toHaveLength(1);
+      expect(told[0]).toContain('lost');
+      expect(told[0]).not.toContain('claim_work');
+      // A workflow whose time is up takes no commits.
+      h.advance(h.state().deadlineAt);
+      await expect(h.kernel.call(main, 'submit_work', { commit: 'fix' })).rejects.toThrow('Workflow is inactive');
+      expect(h.offers).toHaveLength(1);
+    });
+
+    it('answers what kept the commits out of the queue, and adds no item for them', async () => {
+      const h = offered();
+      await h.start('ws-1');
+      const refused = h.kernel.call(main, 'submit_work', { commit: 'nowhere' });
+      await vi.waitFor(() => expect(h.offers).toHaveLength(1));
+      h.answers[0]!.reject(new Error('No repository of this workflow has the commit nowhere'));
+      await expect(refused).rejects.toThrow('No repository of this workflow has the commit nowhere');
+      // The branch holds all of it already.
+      const there = h.kernel.call(main, 'submit_work', { commit: 'old' });
+      await vi.waitFor(() => expect(h.offers).toHaveLength(2));
+      h.answers[1]!.resolve({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'abc', commits: 0 });
+      expect(await there).toEqual({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'abc', commits: 0 });
+      expect(h.state().workQueue!.items.map(item => item.key)).toEqual(['bug-1']);
+      await expect(h.kernel.call(main, 'submit_work', {})).rejects.toThrow('commit');
+      await expect(h.kernel.call(main, 'submit_work', { commit: 'fix', front: true })).rejects.toThrow('Unsupported submit_work option');
+      expect(h.offers).toHaveLength(2);
+    });
+
+    it('is handed to the queue again after a restart, as the main agent\'s', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'workflow-submitted-'));
+      closes.push(() => rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+      const h = offered();
+      await h.start('ws-1');
+      await h.submit();
+      const path = join(directory, 'snapshot.sqlite');
+      replaceWorkflowState(path, h.state());
+      const taken: Resumed[][] = [], answers: Array<{ resolve(report: unknown): void; reject(error: unknown): void }> = [];
+      const restored = offered(path, inputs => { taken.push(inputs); return inputs.map(() => new Promise((resolve, reject) => { answers.push({ resolve, reject }); })); });
+      expect(restored.item()).toMatchObject({ status: 'claimed' });
+      expect(await restored.kernel.resumeAfterRestart()).toMatchObject([{ resumed: true, requeued: 1 }]);
+      expect(taken).toEqual([[{ workspace: 'main', targetCommit: 'aaa', headCommit: head, commits: 2, since: 1_000_000, key, member: 'main agent', signal: expect.any(AbortSignal), noticed: expect.any(Function) }]]);
+      answers[0]!.resolve({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'ccc', commits: 2 });
+      await vi.waitFor(() => expect(restored.item()).toMatchObject({ status: 'completed', result: { headCommit: 'ccc', commits: 2 } }));
+    }, 30_000);
+  });
 });
 
 describe('claim, fix and land through the runtime', () => {
@@ -2568,6 +2799,62 @@ describe('claim, fix and land through the runtime', () => {
     // A clash is answered in the member's worktree when the other fix has landed, and comes back from the queue when both waited in it.
     expect(rejected.every(status => status === 'conflict')).toBe(true);
     expect(returned.every(status => status === 'conflict')).toBe(true);
+  }, 120_000);
+
+  it('lands a commit of the main agent through the same queue as a member\'s fix, by the CLI of the main agent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflow-main-land-'));
+    closes.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+    const repo = join(dir, 'repo'); await mkdir(repo);
+    await git(repo, 'init', '-b', 'main'); await git(repo, 'config', 'user.name', 'Test'); await git(repo, 'config', 'user.email', 'test@localhost');
+    await writeFile(join(repo, 'README'), 'base\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'base');
+    const root: WorkflowRoot = { scopeId: 'chat', profile: 'embedded', agentKind: 'custom-agent', cwdRealpath: repo, policyFingerprint: 'full', catalogBinding: 'main', modelSettings: {} };
+    // The fixer waits for the main agent's commit to land before it makes its own fix on top of it.
+    const go = join(dir, 'go');
+    const runtime = new WorkflowRuntime({ path: join(dir, 'workflows.sqlite'), resolveRoot: async () => root, wakeMain: async () => {}, authorizeWorkspace: async () => {},
+      runner: { async start(spec) {
+        await spec.validateBeforeRun();
+        const cwd = spec.workspace!.path;
+        const work = (async () => {
+          await vi.waitFor(() => access(go), { timeout: 60_000, interval: 50 });
+          for (;;) {
+            const grant = await callWorkflow('claim_work', {}, spec.env) as { item: { key: string } } | null;
+            if (!grant) return;
+            await writeFile(join(cwd, 'fixed.txt'), grant.item.key + '\n');
+            await git(cwd, 'add', '.'); await git(cwd, '-c', 'user.name=Fixer', '-c', 'user.email=fixer@localhost', 'commit', '-m', grant.item.key);
+            expect(await callWorkflow('submit_work', { result: { fixed: grant.item.key } }, spec.env)).toMatchObject({ status: 'submitted' });
+          }
+        })();
+        return { runId: randomUUID(), result: work.then(() => 'completed' as const, () => 'failed' as const), stop: async () => {}, waitForExit: async () => { await work.catch(() => {}); return true; },
+          stopReason: () => undefined,
+          async *events() {
+            yield { type: 'session' as const, nativeSessionId: spec.resume?.id ?? randomUUID() };
+            try { await work; yield { type: 'final_text' as const, text: 'queue drained' }; yield { type: 'done' as const, normal: true }; }
+            catch (error) { yield { type: 'error' as const, message: String(error) }; yield { type: 'done' as const, normal: false }; }
+          } };
+      } } });
+    await runtime.start(); closes.push(() => runtime.close());
+    const main = runtime.bindMain(root.scopeId, 'start');
+    await callWorkflow('run_script', { operationId: randomUUID(), goal: 'Fix a bug', plan: 'One fixer lands a fix; the main agent lands a rule the fix must pass.', maxConcurrent: 1, maxAgents: 8,
+      script: await readFile(new URL('../../../workflow-definitions/scripted/examples/claim-and-land.js', import.meta.url), 'utf8'),
+      args: { members: 1, isolation: 'worktree', items: [{ key: 'bug-0', title: 'bug-0' }], checks: [{ argv: [process.execPath, '-e', `if(!require('fs').existsSync('RULES'))process.exit(1)`] }] } }, main.env);
+    // The fixer's worktree is there: the workflow has a repository to land in.
+    await vi.waitFor(async () => { await runtime.tick(); expect(runtime.kernel.state(root.scopeId)?.tasks.some(task => task.workspaceId && task.status === 'running')).toBe(true); }, { timeout: 60_000, interval: 100 });
+    // The main agent commits where it works, on no branch the queue knows, and submits the commit.
+    await writeFile(join(repo, 'RULES'), 'no fix without a rule\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'the rule');
+    const rule = await git(repo, 'rev-parse', 'HEAD');
+    const answer = await callWorkflow('submit_work', { commit: 'HEAD' }, main.env) as { status: string; key: string; headCommit: string; commits: number };
+    expect(answer).toMatchObject({ status: 'submitted', key: `main-${rule.slice(0, 12)}`, headCommit: rule, commits: 1 });
+    const item = () => runtime.kernel.state(root.scopeId)!.workQueue!.items.find(item => item.key === answer.key)!;
+    await vi.waitFor(() => expect(item()).toMatchObject({ status: 'completed', result: { commits: 1 } }), { timeout: 60_000, interval: 100 });
+    main.release();
+    await writeFile(go, '');
+    await vi.waitFor(async () => { await runtime.tick(); expect(runtime.kernel.state(root.scopeId)?.script?.status).not.toBe('running'); }, { timeout: 100_000, interval: 100 });
+    const state = runtime.kernel.state(root.scopeId)!;
+    expect(state.script).toMatchObject({ status: 'result_ready' });
+    const result = JSON.parse(state.artifacts.find(artifact => artifact.ref === state.script?.resultRef)!.text!) as { branch: string };
+    // The rule landed first, as the commit it was, and the fix on it passed the check the rule is for.
+    expect((await git(repo, 'log', '--format=%s', '--reverse', `main~1..${result.branch}`)).split('\n')).toEqual(['the rule', 'bug-0']);
+    expect(await git(repo, 'merge-base', '--is-ancestor', rule, result.branch).then(() => true, () => false)).toBe(true);
   }, 120_000);
 
   it('keeps the fixes that wait for a train through a restart of the bridge, and lands them without asking their members again', async () => {
