@@ -18,6 +18,21 @@ const LONG_CALLS: Record<string, number> = { submit_work: 6 * 3_600_000, configu
   // addition that then went through, and its repeated call was refused while the first was still at work.
   staff_swarm: 3_600_000 };
 const CALL_TIMEOUT_MS = 15_000;
+/**
+ * How long a call that is safe to repeat goes on being asked of a controller that is running and does not answer:
+ * its process was busy for half a minute at a time in production, and an agent's shell call that names no limit of
+ * its own is given at least three minutes.
+ */
+const UNANSWERED_WAIT_MS = 60_000;
+/** Operations that only read, so that asking again changes nothing. */
+const READ_CALLS = new Set(['status', 'read_context', 'read_artifact', 'read_checkpoint', 'read_board', 'search_board', 'worker_messages', 'work_status', 'search_work']);
+/**
+ * Operations whose operationId does not make a repeat return the first answer. tell_worker (from the main agent),
+ * reply_main, withdraw_work and expedite_work do not go by one and act again. A claim_work that is repeated while the
+ * first call still moves the worktree answers without saying where the worktree is. The record of a run_script
+ * answers only while the workflow it started is the bound one: repeated after that workflow ended, it starts another.
+ */
+const UNREPEATABLE_CALLS = new Set(['tell_worker', 'reply_main', 'withdraw_work', 'expedite_work', 'claim_work', 'run_script']);
 /** While a long call is pending the response sends whitespace this often, which keeps the client's idle timers from firing. */
 const KEEPALIVE_MS = 20_000;
 /** How long a caller waits for a controller that is restarting before its call fails. */
@@ -164,29 +179,71 @@ function workflowEndpoint(env: NodeJS.ProcessEnv): string | undefined {
 export interface WorkflowCallOptions {
   /** How long to keep repeating a call that a restarting controller cannot answer. Defaults to ten minutes. */
   restartWaitMs?: number;
+  /** How long one attempt waits for the answer to a call that is not a long one. Defaults to 15 seconds. */
+  timeoutMs?: number;
+  /** How long to keep repeating a call that a running controller does not answer. Defaults to one minute. */
+  unansweredWaitMs?: number;
   /** Called once, when the call starts to wait for the controller. */
   onWait?(reason: string): void;
 }
 
 /**
- * Calls the controller of this run. A worker can outlive its controller: while the controller is down or has not
- * yet taken the worker's turn up again, the call is repeated against the published endpoint until it is answered.
- * Operations are idempotent under their operationId, so a call the old controller had begun is safe to repeat.
+ * Whether a call that may have reached the controller can be sent again without acting twice: it only reads, or it
+ * names the operationId under which the controller keeps its answer and returns that answer to a repeat.
+ */
+export function repeatsSafely(method: string, args: unknown): boolean {
+  if (READ_CALLS.has(method)) return true;
+  const operationId = (args as { operationId?: unknown } | null)?.operationId;
+  return typeof operationId === 'string' && operationId !== '' && !UNREPEATABLE_CALLS.has(method);
+}
+
+const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`;
+
+/**
+ * The error of a call that got no answer: what happened, and what the caller can rely on when it calls again.
+ * `taken` is whether the controller may have begun the call.
+ */
+function unanswered(method: string, args: unknown, happened: string, taken: boolean): Error {
+  const advice = !taken ? 'The controller never took the call, so nothing was applied: call it again once the controller is back.'
+    : READ_CALLS.has(method) ? 'The call only reads: call it again.'
+    : repeatsSafely(method, args) ? 'The call may have been applied. Repeating it with the same operationId and the same input is safe: the controller applies it only once.'
+    : `The call may have been applied, and ${UNREPEATABLE_CALLS.has(method) ? `an operationId does not make a repeat of ${method} safe` : 'it names no operationId'}, so a repeat could act twice. `
+      + 'Read how things stand (status, read_context, work_status, read_board) before you call it again.';
+  return new Error(`${happened} ${advice}`);
+}
+
+/**
+ * Calls the controller of this run, and repeats a call that got no answer wherever a repeat cannot act twice.
+ * - A worker can outlive its controller. While the controller is down, or has not yet taken the worker's turn up
+ *   again, the call is repeated against the published endpoint: a connection that was refused delivered nothing,
+ *   and a closing controller asks for the repeat itself.
+ * - A controller that is running may not answer in time, or the connection may break, after the call reached it. It
+ *   may have applied the call or may yet apply it, so only a call that `repeatsSafely` is sent again; any other
+ *   fails and says that its outcome is unknown.
+ * A long call waits as long as its work may take and is repeated as it always was.
  */
 export async function callWorkflow(method: string, args: unknown, env = process.env, options: WorkflowCallOptions = {}): Promise<unknown> {
   const token = env.AGENT_WORKFLOW_TOKEN;
+  const long = Object.hasOwn(LONG_CALLS, method);
+  const timeoutMs = long ? LONG_CALLS[method]! : options.timeoutMs ?? CALL_TIMEOUT_MS;
+  const repeatable = long || repeatsSafely(method, args);
   // Only a published endpoint moves to the next controller; without one there is nothing to wait for.
-  const waitMs = env.AGENT_WORKFLOW_ENDPOINT_FILE ? options.restartWaitMs ?? RESTART_WAIT_MS : 0;
-  // The wait starts when the controller is first missed, however long the call had been running by then.
-  let waitUntil: number | undefined;
-  for (let delay = 250; ; delay = Math.min(delay * 2, 5_000)) {
+  const restartWaitMs = env.AGENT_WORKFLOW_ENDPOINT_FILE ? options.restartWaitMs ?? RESTART_WAIT_MS : 0;
+  const started = Date.now();
+  // Each wait starts when its cause is first met, however long the call had been running by then.
+  let goneUntil: number | undefined;
+  let unansweredUntil: number | undefined;
+  let taken = false;
+  let waiting = false;
+  for (let delay = 250, attempt = 1; ; delay = Math.min(delay * 2, 5_000), attempt++) {
     const endpoint = workflowEndpoint(env);
     if (!endpoint || !token) throw new Error('This command requires a bridge-managed workflow run');
     const url = new URL(endpoint);
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/workflow' || url.username || url.password) throw new Error('Invalid local workflow endpoint');
     let failure: Error | undefined;
+    let timedOut = false;
     try {
-      const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(LONG_CALLS[method] ?? CALL_TIMEOUT_MS),
+      const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args }) });
       const body = await response.json() as { ok: boolean; result?: unknown; error?: string; retry?: boolean };
       if (body.ok) return body.result;
@@ -194,17 +251,35 @@ export async function callWorkflow(method: string, args: unknown, env = process.
       const message = typeof body.error === 'string' ? body.error : '';
       failure = new Error(message.trim() ? message : `Workflow request failed without an error message (method ${method}, route POST /workflow, HTTP ${response.status})`);
       if (!body.retry) throw failure;
+      // A closing controller asks for the call again, whether it refused it or cut it short.
+      taken = true;
     } catch (error) {
-      // The controller answered, or the call ran out of time: neither is helped by asking again.
-      if (error === failure || (error as Error)?.name === 'TimeoutError') throw error;
-      // Anything else is a connection that was refused or cut: the controller is down or went down mid-call.
-      failure ??= error instanceof Error ? error : new Error(String(error));
+      // The controller answered.
+      if (error === failure) throw error;
+      timedOut = (error as Error)?.name === 'TimeoutError';
+      // A long call has waited as long as its work may take.
+      if (timedOut && long) throw error;
+      const cause = (error as { cause?: { code?: string; message?: string } })?.cause;
+      // A refused connection delivered nothing; anything else may have left the call with the controller.
+      if (cause?.code !== 'ECONNREFUSED') {
+        taken = true;
+        if (!repeatable) {
+          throw unanswered(method, args, (timedOut ? `The workflow controller did not answer ${method} within ${seconds(timeoutMs)}: its process is running, and busy or stuck.`
+            : `The connection to the workflow controller broke while it handled ${method} (${cause?.message ?? (error as Error)?.message ?? String(error)}).`) + ' It was not asked again.', true);
+        }
+      }
+      failure = timedOut ? new Error(`no answer within ${seconds(timeoutMs)}`) : cause?.message ? new Error(cause.message) : error instanceof Error ? error : new Error(String(error));
     }
-    if (waitUntil === undefined) {
-      waitUntil = Date.now() + waitMs;
-      if (waitMs > 0) options.onWait?.(failure!.message);
+    const until = timedOut ? (unansweredUntil ??= Date.now() + (options.unansweredWaitMs ?? UNANSWERED_WAIT_MS)) : (goneUntil ??= Date.now() + restartWaitMs);
+    if (!waiting && (timedOut || restartWaitMs > 0)) {
+      waiting = true;
+      options.onWait?.(failure.message);
     }
-    if (Date.now() + delay > waitUntil) throw failure;
+    if (Date.now() + delay > until) {
+      throw unanswered(method, args, timedOut
+        ? `The workflow controller did not answer ${method} in ${seconds(Date.now() - started)} and ${attempt} attempts: its process is running, and busy or stuck.`
+        : `The workflow controller is not available for ${method} (${failure.message})${attempt > 1 ? `, and was not after ${seconds(Date.now() - started)} and ${attempt} attempts` : ''}.`, taken);
+    }
     await new Promise(resolve => setTimeout(resolve, delay));
   }
 }

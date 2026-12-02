@@ -1,10 +1,13 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createSocketServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { callWorkflow, WorkflowIpc } from '../src/engine/ipc';
+import { callWorkflow, repeatsSafely, WorkflowIpc } from '../src/engine/ipc';
+import { WorkflowKernel } from '../src/engine/kernel';
+import { BUILTIN_WORKFLOW_TOOLS } from '../src/engine/tools/registry';
+import type { WorkflowRoot, WorkflowWorkerRequest, WorkflowWorkerResult } from '../src/engine/types';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
@@ -101,5 +104,176 @@ describe('workflow IPC', () => {
     const second = new WorkflowIpc(async (_caller, method, args) => ({ method, args }), undefined, endpointFile); await second.listen(); cleanup.push(() => second.close());
     second.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a2' }, Date.now() + 60_000, binding.tokenHash);
     expect(await pending).toEqual({ method, args: { operationId: 'land' } });
+  });
+});
+
+/** A controller whose process is busy: it takes the calls and answers none until `answerFrom` of them have come. */
+async function silentController(answerFrom = Infinity) {
+  const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+  const held: Array<() => void> = [];
+  const ipc = new WorkflowIpc((_caller, method, args) => {
+    calls.push({ method, args });
+    return calls.length >= answerFrom ? Promise.resolve({ answered: calls.length }) : new Promise(resolve => { held.push(() => resolve(undefined)); });
+  });
+  await ipc.listen();
+  // The calls it never answered end with the test, so that closing does not wait for their connections.
+  cleanup.push(async () => { for (const answer of held) answer(); await ipc.close(); });
+  const { env } = ipc.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a' }, Date.now() + 60_000);
+  return { calls, env };
+}
+
+describe('a call that got no answer', () => {
+  it.each([
+    ['a read', 'read_context', {}],
+    ['a change that names its operationId', 'answer', { operationId: 'answer-1', ask: 3, text: 'done' }],
+  ])('is asked again of a controller that is running and silent when it is %s', async (_what, method, args) => {
+    const { calls, env } = await silentController(3);
+    const waits: string[] = [];
+    // On a loaded host an attempt the controller does answer may time out as well, and is then repeated like the others.
+    expect(await callWorkflow(method, args, env, { timeoutMs: 400, onWait: reason => waits.push(reason) })).toEqual({ answered: calls.length });
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    expect(calls.every(call => call.method === method && JSON.stringify(call.args) === JSON.stringify(args))).toBe(true);
+    expect(waits).toEqual(['no answer within 0.4 s']);
+  });
+
+  it.each([
+    ['names no operationId', 'answer', { ask: 3, text: 'done' }, 'and it names no operationId, so a repeat could act twice'],
+    ['is spoken again by a repeat', 'tell_worker', { operationId: 'tell-1', target: 'dev', text: 'stop' }, 'does not make a repeat of tell_worker safe'],
+    ['is answered again by a repeat', 'reply_main', { operationId: 'reply-1', text: 'ok' }, 'does not make a repeat of reply_main safe'],
+    ['asks the landing queue again', 'withdraw_work', { operationId: 'withdraw-1', key: 'item', reason: 'wrong' }, 'does not make a repeat of withdraw_work safe'],
+    ['may still be moving the worktree', 'claim_work', { operationId: 'claim-1' }, 'does not make a repeat of claim_work safe'],
+    ['may start a second workflow', 'run_script', { operationId: 'start-1', goal: 'g', plan: 'p', script: 'return 1;' }, 'does not make a repeat of run_script safe'],
+  ])('is not sent again when it %s, and says that its outcome is unknown', async (_why, method, args, reason) => {
+    const { calls, env } = await silentController();
+    const failed = await callWorkflow(method, args, env, { timeoutMs: 300 }).catch(error => error as Error);
+    expect(failed).toBeInstanceOf(Error);
+    expect((failed as Error).message).toContain(`The workflow controller did not answer ${method} within 0.3 s: its process is running, and busy or stuck. It was not asked again. The call may have been applied, and `);
+    expect((failed as Error).message).toContain(reason);
+    expect(calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it.each([
+    ['a change that names its operationId', 'note', { operationId: 'note-1', text: 'found it' }, 'The call may have been applied. Repeating it with the same operationId and the same input is safe'],
+    ['a read', 'work_status', {}, 'The call only reads: call it again.'],
+  ])('gives up on a controller that stays silent, and says that %s is safe to repeat', async (_what, method, args, advice) => {
+    const { calls, env } = await silentController();
+    const failed = await callWorkflow(method, args, env, { timeoutMs: 300, unansweredWaitMs: 1_000 }).catch(error => error as Error);
+    expect((failed as Error).message).toMatch(new RegExp(`^The workflow controller did not answer ${method} in [\\d.]+ s and \\d+ attempts: its process is running, and busy or stuck\\.`));
+    expect((failed as Error).message).toContain(advice);
+    expect(calls.length).toBeGreaterThan(1);
+  });
+
+  /** A controller that dies with the first call it was sent, and whose successor answers. */
+  async function dyingController() {
+    const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const sockets: Socket[] = [];
+    const server = createSocketServer(socket => {
+      sockets.push(socket);
+      socket.on('error', () => {});
+      socket.once('data', () => {
+        if (sockets.length === 1) socket.destroy();
+        else socket.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"ok":true,"result":"second"}');
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => { for (const socket of sockets) socket.destroy(); server.close(() => resolve()); }));
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/workflow`;
+    await writeFile(join(dir, 'endpoint.json'), JSON.stringify({ endpoint }));
+    return { sockets, env: { AGENT_WORKFLOW_ENDPOINT: endpoint, AGENT_WORKFLOW_ENDPOINT_FILE: join(dir, 'endpoint.json'), AGENT_WORKFLOW_TOKEN: 'token' } };
+  }
+
+  it('repeats a call whose connection broke only when a repeat cannot act twice', async () => {
+    const safe = await dyingController();
+    expect(await callWorkflow('complete_work', { operationId: 'complete-1', claimId: 'c', generation: 1, result: 'ok' }, safe.env, { restartWaitMs: 5_000 })).toBe('second');
+    expect(safe.sockets).toHaveLength(2);
+
+    const unsafe = await dyingController();
+    await expect(callWorkflow('reply_main', { text: 'ok' }, unsafe.env, { restartWaitMs: 5_000 }))
+      .rejects.toThrow(/The connection to the workflow controller broke while it handled reply_main \(.*\)\. It was not asked again\. The call may have been applied, and an operationId does not make a repeat of reply_main safe/);
+    expect(unsafe.sockets).toHaveLength(1);
+  });
+
+  it('repeats any call that a controller that is down never received', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflow-ipc-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const endpointFile = join(dir, 'endpoint.json');
+    const first = new WorkflowIpc(async () => 'first', undefined, endpointFile); await first.listen();
+    const binding = first.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a' }, Date.now() + 60_000);
+    await first.close();
+
+    const waits: string[] = [];
+    const pending = callWorkflow('reply_main', { text: 'ok' }, binding.env, { onWait: reason => waits.push(reason) });
+    await vi.waitFor(() => expect(waits).toHaveLength(1));
+    expect(waits[0]).toContain('ECONNREFUSED');
+    let bound = false;
+    const second = new WorkflowIpc(async () => 'second', undefined, endpointFile, hash => !bound && hash === binding.tokenHash);
+    await second.listen(); cleanup.push(() => second.close());
+    second.bind({ kind: 'worker', scopeId: 'topic', workflowId: 'w', taskId: 't', attemptId: 'a2' }, Date.now() + 60_000, binding.tokenHash);
+    bound = true;
+    expect(await pending).toBe('second');
+
+    const gone = new WorkflowIpc(async () => 'ok', undefined, join(dir, 'gone.json')); await gone.listen();
+    const lost = gone.bind({ kind: 'main', scopeId: 'topic' }, Date.now() + 60_000);
+    await gone.close();
+    await expect(callWorkflow('tell_worker', { target: 'dev', text: 'stop' }, lost.env, { restartWaitMs: 400 }))
+      .rejects.toThrow(/The workflow controller is not available for tell_worker \(connect ECONNREFUSED .*The controller never took the call, so nothing was applied/);
+  });
+
+  it('has the controller apply a call once when its first answer came too late, and return that answer to the repeat', async () => {
+    const root: WorkflowRoot = { scopeId: 'late-scope', profile: 'default', agentKind: 'codex', cwdRealpath: '/workspace',
+      policyFingerprint: 'policy', catalogBinding: 'root', modelSettings: {} };
+    const kernel = new WorkflowKernel(':memory:', {
+      resolveRoot: async () => root,
+      wakeMain: async () => {},
+      execute: async (request: WorkflowWorkerRequest): Promise<WorkflowWorkerResult> =>
+        new Promise(resolve => request.signal.addEventListener('abort', () => resolve({ status: 'stopped' }), { once: true })),
+    }, () => 1_000);
+    cleanup.push(async () => { await kernel.close(); });
+    const caller = { kind: 'main' as const, scopeId: 'late-scope', allowStart: true };
+    await kernel.call(caller, 'run_script', { operationId: 'start', goal: 'goal', plan: 'plan', script: 'return 1;', maxConcurrent: 1 });
+    const { workflowId } = kernel.state('late-scope')!;
+
+    let asked = 0;
+    const ipc = new WorkflowIpc(async (from, method, args) => {
+      const answer = await kernel.call(from, method, args);
+      // The controller applied the first call and then was too busy to say so in time.
+      if (++asked === 1) await new Promise(resolve => setTimeout(resolve, 600));
+      return answer;
+    });
+    await ipc.listen(); cleanup.push(() => ipc.close());
+    const { env } = ipc.bind(caller, Date.now() + 60_000);
+    const goal = { operationId: 'goal-1', workflowId, text: 'Ship the fix' };
+    const before = kernel.state('late-scope')!.stateVersion;
+    const answered = await callWorkflow('set_goal', goal, env, { timeoutMs: 200 });
+
+    expect(asked).toBeGreaterThanOrEqual(2);
+    const version = kernel.state('late-scope')!.stateVersion;
+    expect(version).toBe(before + 1);
+    expect(answered).toMatchObject({ stateVersion: version });
+    // A third call of the same operation is answered from the record as well, and changes nothing.
+    expect(await kernel.call(caller, 'set_goal', goal)).toEqual(answered);
+    expect(kernel.state('late-scope')!.stateVersion).toBe(version);
+  });
+
+  it('classes every operation the controller offers', () => {
+    const keyed = { operationId: 'id' };
+    const long = ['submit_work', 'configure_landing', 'staff_swarm'];
+    // Main operations say what they are: a read needs no ID, a mutation is recorded under its operationId, and a
+    // direct one acts outside the store without one. A start is recorded only for as long as its workflow runs.
+    for (const name of BUILTIN_WORKFLOW_TOOLS.mainNames().filter(name => !long.includes(name))) {
+      const kind = BUILTIN_WORKFLOW_TOOLS.main(name)!.kind;
+      expect([name, repeatsSafely(name, {}), repeatsSafely(name, keyed)]).toEqual([name, kind === 'read', kind === 'read' || kind === 'mutate']);
+    }
+    // Worker operations do not, so each is listed here as its implementation was read: adding one fails this test
+    // until it is put where it belongs.
+    const reads = ['read_artifact', 'read_context', 'read_board', 'search_board', 'work_status', 'search_work'];
+    const recorded = ['set_status', 'wake_me', 'checkpoint', 'defer_todo', 'pass_todo', 'ask', 'answer', 'note', 'resolve_post', 'swarm_finish',
+      'enqueue_work', 'retry_work', 'update_work', 'settle_work', 'checkpoint_work', 'complete_work', 'fail_work', 'release_claim', 'run_workflow'];
+    const unsafe = ['tell_worker', 'reply_main', 'claim_work', 'withdraw_work', 'expedite_work'];
+    expect(BUILTIN_WORKFLOW_TOOLS.workerNames().filter(name => !long.includes(name)).sort()).toEqual([...reads, ...recorded, ...unsafe].sort());
+    for (const name of reads) expect([name, repeatsSafely(name, {})]).toEqual([name, true]);
+    for (const name of recorded) expect([name, repeatsSafely(name, {}), repeatsSafely(name, keyed)]).toEqual([name, false, true]);
+    for (const name of unsafe) expect([name, repeatsSafely(name, keyed)]).toEqual([name, false]);
   });
 });
