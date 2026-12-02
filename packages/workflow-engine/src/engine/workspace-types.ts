@@ -183,9 +183,11 @@ export interface LandingTrain {
    * `done` when the train answered its submissions or sent them on to the next one; `restacked` when it stopped to run
    * again without a submission that was withdrawn; `preempted` when it stopped for a submission that was put at the
    * head of the queue, and runs again after the train that carries that one; `halted` and `retrying` when it kept them
-   * for a branch that has to be settled or for a failure of its own; `failed` when it gave them up.
+   * for a branch that has to be settled or for a failure of its own;
+   * `moved` when the branch was moved from outside while its checks ran, so it landed nothing: the submission that
+   * failed them was answered and the ones that passed ride the next train on their own; `failed` when it gave them up.
    */
-  outcome: 'done' | 'restacked' | 'preempted' | 'halted' | 'retrying' | 'failed';
+  outcome: 'done' | 'restacked' | 'preempted' | 'halted' | 'moved' | 'retrying' | 'failed';
   error?: string;
 }
 

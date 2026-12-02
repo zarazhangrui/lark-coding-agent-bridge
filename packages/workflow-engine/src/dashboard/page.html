@@ -428,7 +428,7 @@ const TODO = { dry: '队列断粮', idle: '成员空闲', member: '成员停止'
 const CLAIM = { active: '持有中', completed: '已完成', failed: '失败', released: '已交还', expired: '租约过期', cancelled: '已取消' };
 const LAND = { landed: ['good', '已落地'], next: ['mute', '坐下一班'], check_failed: ['bad', '检查不过'], conflict: ['serious', '冲突'], withdrawn: ['mute', '已撤回'], failed: ['bad', '列车放弃'],
   lost: ['warn', '队列丢失'], rejected: ['serious', '被拒'], halted: ['warn', '分支停止'], taken: ['mute', '待叠入'], stacked: ['run', '已叠入'] };
-const TRAIN = { done: ['good', '跑完'], restacked: ['mute', '有撤回，重新组批'], preempted: ['mute', '让提到队首的提交先走'], halted: ['warn', '等分支处理'], retrying: ['warn', '自身出错，重跑'], failed: ['bad', '放弃整班'] };
+const TRAIN = { done: ['good', '跑完'], restacked: ['mute', '有撤回，重新组批'], preempted: ['mute', '让提到队首的提交先走'], halted: ['warn', '等分支处理'], moved: ['mute', '分支被队列外推进，过检的下一班先落'], retrying: ['warn', '自身出错，重跑'], failed: ['bad', '放弃整班'] };
 const STEP = { stacking: '组批中', checking: '检查中', landing: '推进分支' };
 // 列车工作树上轮流进行的几件事（LandingUse）：列车没开出时，占着工作树的是其中哪一件。
 const USE = { train: '列车', 'new checks': 'configure_landing 试跑新的检查命令', 'outside commits': '核对队列外的提交', branch: 'configure_landing 恢复或接受分支' };

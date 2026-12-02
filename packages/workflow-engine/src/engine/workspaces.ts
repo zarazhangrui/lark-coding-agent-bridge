@@ -104,11 +104,15 @@ interface Candidate { ws: WorkspaceBinding; base: string; head: string; commits:
    * It was put at the head of the queue (see `expedite`): it boards ahead of the ones that were not, on a train
    * without them. `reason` is who asked and why; `turn` orders such submissions, the first that was put there first.
    */
-  front?: { reason: string; turn: number } }
+  front?: { reason: string; turn: number };
+  /**
+   * The checks passed it together with the others that carry this mark, on a train that could not land them because
+   * the branch had moved under it. They ride the next train without the rest, so one run of the checks on the branch
+   * as it is now lands them.
+   */
+  proven?: object }
 /** A Git command that failed. In a train's worktree that is the train's trouble, not that of the submissions it carries. */
 class GitFailure extends Error {}
-/** The landing branch moved while a train's checks ran, so what they passed on is no longer what would land. */
-class BranchMoved extends Error {}
 /** The landing branch is somewhere the queue cannot accept; its submissions wait until the main agent has settled it. */
 class LandingHalted extends Error { constructor(readonly notice: string) { super(notice); } }
 /** A submission was withdrawn from a train that had stacked it: the train stops and runs again without it. */
@@ -131,7 +135,9 @@ interface TrainRun { batch: Candidate[]; since: number; step: 'stacking' | 'chec
   /** The digest of the check commands it ran: how long a check usually takes is only said of runs under the same ones. */
   checked?: string;
   /** The run of the checks that is going on, for whoever watches the queue (see `LandingLive`). */
-  checking?: { submissions: number; since: number } }
+  checking?: { submissions: number; since: number };
+  /** The branch was moved from outside while the checks ran, so nothing of this run landed (see `Candidate.proven`). */
+  moved?: boolean }
 interface Train { queue: Candidate[]; running: boolean; trouble?: TrainTrouble; current?: TrainRun;
   /** The halt the train waits out, as the main agent was told of it. */
   halted?: string;
@@ -1387,8 +1393,10 @@ export class WorkflowWorkspaces {
         if (!train.queue.length) return;
         const landing = this.landing(train.queue[0]!.ws.workflowId);
         // The submissions that were put at the head of the queue ride without the others: nothing of theirs is then
-        // searched for the one that breaks the checks, and a single run of them lands what cannot wait.
-        const others = train.queue.findIndex(candidate => candidate.front === undefined);
+        // searched for the one that breaks the checks, and a single run of them lands what cannot wait. So do the ones
+        // the checks passed together before the branch moved under their train (see `Candidate.proven`).
+        const lead = train.queue[0]!;
+        const others = train.queue.findIndex(candidate => lead.proven ? candidate.proven !== lead.proven : candidate.front === undefined);
         const batch = train.queue.splice(0, Math.min(landing?.batch ?? train.queue.length, others > 0 ? others : train.queue.length));
         const run: TrainRun = train.current = { batch, since: Date.now(), step: 'stacking', checks: 0, stack: [], held: new Map(), stop: new AbortController(), probes: [] };
         this.mirror(key);
@@ -1399,7 +1407,7 @@ export class WorkflowWorkspaces {
           train.current = undefined;
           this.requeue(train, again);
           train.trouble = undefined; train.halted = undefined;
-          this.logTrain(run, 'done');
+          this.logTrain(run, run.moved ? 'moved' : 'done');
           this.tidy(key, batch[0]!.ws.repository);
         } catch (error) {
           train.current = undefined;
@@ -1466,11 +1474,11 @@ export class WorkflowWorkspaces {
    */
   private retryDelay(train: Train, error: unknown): number | undefined {
     const delays = this.timing.retryDelaysMs, failures = (train.trouble?.failures ?? 0) + 1;
-    if (!(error instanceof GitFailure || error instanceof BranchMoved) || failures > delays.length) return undefined;
+    if (!(error instanceof GitFailure) || failures > delays.length) return undefined;
     const reason = error.message.slice(0, 600);
     train.trouble = { failures, since: train.trouble?.since ?? Date.now(), reason, repeated: train.trouble?.reason === reason,
       ...(train.trouble?.mended ? { mended: train.trouble.mended } : {}) };
-    return error instanceof BranchMoved ? 0 : delays[failures - 1]!;
+    return delays[failures - 1]!;
   }
   /** What the main agent hears about a train that failed for a reason of its own; it travels with the next reports. */
   private troubled(ws: WorkspaceBinding, trouble: TrainTrouble, recovered: boolean): string {
@@ -1733,7 +1741,7 @@ export class WorkflowWorkspaces {
     if (verdict.halt) throw new LandingHalted(verdict.notice ?? verdict.halt);
     const expected = verdict.head, key = this.trainKey(ws);
     // A train that got here after failing for a reason of its own says so; the main agent can tell the members.
-    const notice = [this.unsaid.get(key), trouble && !(trouble.reason.startsWith('Landing branch was moved')) ? this.troubled(ws, trouble, true) : undefined].filter(Boolean).join('\n') || undefined;
+    const notice = [this.unsaid.get(key), trouble ? this.troubled(ws, trouble, true) : undefined].filter(Boolean).join('\n') || undefined;
     let said = false;
     const told = <T extends LandReport>(report: T): T => { if (!notice) return report; said = true; return { ...report, notice }; };
     const start = expected ?? batch[0]!.base;
@@ -1812,34 +1820,44 @@ export class WorkflowWorkspaces {
     withdrawn();
     run.step = 'landing';
     this.mirror(key);
-    const head = heads[good]!;
-    if (good) {
-      // The next run looks at the branch first: it vouches for what was added and stacks these submissions on it, or halts.
-      if (await this.refHead(ws.repository, targetRef, signal) !== expected) throw new BranchMoved('Landing branch was moved from outside the landing queue; submit again');
+    // The branch may have been moved from outside while the checks ran, and then what they passed is not what would
+    // land. What they found still holds between the submissions and is kept: the one that failed is answered, and the
+    // ones that passed together ride the next train without the rest, where one run of the checks on the branch as it
+    // is now lands them. That run looks at the branch first: it vouches for what was added, or halts.
+    run.moved = good > 0 && await this.refHead(ws.repository, targetRef, signal) !== expected;
+    const landed = run.moved ? 0 : good, head = heads[landed]!;
+    if (landed) {
       await this.takeBack(ws, targetRef, signal);
-      const landed = stack.slice(0, good), from = landed.slice(0, 16).map(candidate => candidate.ws.id.slice(0, 8)).join(',');
-      await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${good} submission(s), ${landed.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${good > 16 ? ',…' : ''}`, signal);
+      const those = stack.slice(0, landed), from = those.slice(0, 16).map(candidate => candidate.ws.id.slice(0, 8)).join(',');
+      await this.advance(ws, targetRef, head, expected, `bridge-workflow: landed ${landed} submission(s), ${those.reduce((total, candidate) => total + candidate.commits, 0)} commit(s) from ${from}${landed > 16 ? ',…' : ''}`, signal);
       run.head = head;
     }
-    for (const candidate of stack.slice(0, good)) candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: candidate.commits }));
-    if (failure) stack[bad - 1]!.resolve(told({ status: 'check_failed', targetRef, targetCommit: head, headCommit: heads[bad]!, ...failure }));
+    const proven = run.moved ? {} : undefined;
+    for (const candidate of batch) candidate.proven = undefined;
+    for (const candidate of stack.slice(0, good)) {
+      if (proven) { candidate.proven = proven; again.add(candidate); }
+      else candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: candidate.commits }));
+    }
+    if (failure) stack[bad - 1]!.resolve(told({ status: 'check_failed', targetRef, targetCommit: heads[good]!, headCommit: heads[bad]!, ...failure }));
     for (const candidate of stack.slice(bad)) again.add(candidate);
     // What it did not apply to has landed, so it is the branch it clashes with; or it has not, and the next train
     // stacks it anew, without the submission that was turned back.
     for (const [candidate, { below, detail }] of clashed) {
       if (candidate.settled) continue;
-      if (below <= good) candidate.resolve(told({ status: 'conflict', targetRef, targetCommit: heads[below]!, detail }));
+      if (below <= landed) candidate.resolve(told({ status: 'conflict', targetRef, targetCommit: heads[below]!, detail }));
       else again.add(candidate);
     }
     // What it stood on has landed, and with that all it brought; or it has not, and the next train stacks it anew.
     for (const [candidate, below] of held) {
       if (candidate.settled) continue;
-      if (below <= good) candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: 0 }));
+      if (below <= landed) candidate.resolve(told({ status: 'landed', targetRef, headCommit: head, commits: 0 }));
       else again.add(candidate);
     }
     // Said once a report carried it; a train that only requeues its submissions says it on the next.
     if (said) this.unsaid.delete(key);
-    return batch.filter(candidate => again.has(candidate) && !candidate.settled);
+    const back = batch.filter(candidate => again.has(candidate) && !candidate.settled);
+    // The ones that passed together stand first, so the next train is theirs.
+    return proven ? [...back.filter(candidate => candidate.proven === proven), ...back.filter(candidate => candidate.proven !== proven)] : back;
   }
   /**
    * Takes the submission whose commits end at `headCommit` out of the landing queue and answers it `withdrawn`, with

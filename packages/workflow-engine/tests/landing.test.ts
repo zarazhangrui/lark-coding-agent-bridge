@@ -571,6 +571,52 @@ describe('a landing branch that only the queue moves', () => {
     expect(files).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
     expect(files).not.toContain('bad.txt');
   }, 60_000);
+
+  it('keeps what the checks found when the branch moves under a train: answers the one that failed, and lands the ones that passed after one more run', async () => {
+    const h = await fixture();
+    const move = join(h.dir, 'move'), ref = 'refs/heads/bridge-workflow/' + h.state.workflowId + '/result';
+    // The first check that finds the marker commits onto the landing branch from outside the queue, the way a main
+    // agent that lands by hand does while a train is at its checks.
+    const outsider = `if(fs.existsSync(${JSON.stringify(move)})){fs.rmSync(${JSON.stringify(move)});const g=(...a)=>require('child_process').execFileSync('git',['-C',${JSON.stringify(h.repo)},...a],{encoding:'utf8'}).trim();`
+      + `const tip=g('rev-parse',${JSON.stringify(ref)});g('update-ref',${JSON.stringify(ref)},g('commit-tree',g('rev-parse',tip+'^{tree}'),'-p',tip,'-m','outside'),tip)}`;
+    const landing = await h.configure([h.logged(`${outsider};if(fs.existsSync('culprit.txt')){console.error('culprit is here');process.exit(1)}`, true)]);
+    expect(landing.targetRef).toBe(ref);
+    await writeFile(h.gate, '');
+    const first = await h.member('first'); await first.commit('first.txt', 'x\n');
+    expect(await first.land()).toMatchObject({ status: 'landed' });
+    const names = ['a.txt', 'b.txt', 'culprit.txt', 'd.txt'];
+    const [blocker, ...members] = await Promise.all(['blocker', 'a', 'b', 'c', 'd'].map(name => h.member(name)));
+    await blocker!.commit('blocker.txt', 'x\n');
+    await Promise.all(members.map((member, index) => member.commit(names[index]!, 'x\n')));
+    const before = (await h.runs()).length;
+    // The four ride one train behind the blocker; its first check moves the branch.
+    await rm(h.gate, { force: true });
+    const held = blocker!.land(), rest: Array<Promise<LandReport>> = [];
+    await vi.waitFor(async () => expect(await h.runs()).toHaveLength(before + 1), { timeout: 20_000, interval: 20 });
+    for (const member of members) { rest.push(member.land()); await vi.waitFor(() => expect(h.waiting()).toBe(rest.length), { timeout: 20_000, interval: 20 }); }
+    await writeFile(move, '');
+    await writeFile(h.gate, '');
+    expect(await held).toMatchObject({ status: 'landed' });
+    const reports = await Promise.all(rest);
+    expect(reports.map(report => report.status)).toEqual(['landed', 'landed', 'check_failed', 'landed']);
+    expect((reports[2] as Extract<LandReport, { status: 'check_failed' }>).commands[0]!.stderr).toContain('culprit is here');
+    const files = (await git(h.repo, 'ls-tree', '--name-only', landing.targetRef)).split('\n');
+    expect(files).toEqual(expect.arrayContaining(['blocker.txt', 'a.txt', 'b.txt', 'd.txt']));
+    expect(files).not.toContain('culprit.txt');
+    expect(await git(h.repo, 'log', '--format=%s', '--grep=^outside$', landing.targetRef)).toBe('outside');
+    // The blocker's check; the search of the four (all, two, three); one look at the outside commit; one run for the
+    // two that had passed; one for the last. The search is not made again.
+    expect(await h.runs()).toHaveLength(before + 1 + 3 + 1 + 1 + 1);
+    const [last, proven, moved] = await h.trains();
+    expect(moved).toMatchObject({ outcome: 'moved', checks: [{ submissions: 4, passed: false }, { submissions: 2, passed: true }, { submissions: 3, passed: false }],
+      submissions: [{ key: 'item-a', outcome: 'next' }, { key: 'item-b', outcome: 'next' }, { key: 'item-c', outcome: 'check_failed' }, { key: 'item-d', outcome: 'next' }] });
+    expect(moved).not.toHaveProperty('head');
+    expect(proven).toMatchObject({ outcome: 'done', checks: [{ submissions: 2, passed: true }], submissions: [{ key: 'item-a', outcome: 'landed' }, { key: 'item-b', outcome: 'landed' }] });
+    expect(last).toMatchObject({ outcome: 'done', checks: [{ submissions: 1, passed: true }], submissions: [{ key: 'item-d', outcome: 'landed' }] });
+    // Nothing of it counts as a failure of the train's own.
+    expect(await h.branch()).not.toHaveProperty('retrying');
+  }, 60_000);
+
 });
 
 describe('stacking a train', () => {
