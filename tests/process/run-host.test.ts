@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter';
 import { CodexAdapter } from '../../src/agent/codex/adapter';
 import { startAppServerRun } from '../../src/agent/codex/app-server';
@@ -15,9 +15,11 @@ import {
   probeRunHost,
   readRunHostInput,
   removeRunHost,
+  spawnAgentProcess,
   terminateRunHost,
 } from '../../src/agent/run-host';
 import type { AgentEvent, AgentRun } from '../../src/agent/types';
+import { log } from '../../src/core/logger';
 import { runHostRootFor } from '../helpers/run-hosts';
 import { signalCellSupport } from '../helpers/signal-cells';
 import { createTmpProfile, type TmpProfile } from '../helpers/tmp-profile';
@@ -533,4 +535,45 @@ describe.skipIf(process.platform === 'win32')('run host', () => {
     expect(await terminateRunHost(key, 500)).toBe(true);
     expect(existsSync(dir)).toBe(false);
   }, 20_000);
+
+  it('hands over everything the agent wrote when its host has left before this side read it', async () => {
+    // More than a socket holds, written at once by an agent that then ends: its host is left with most of it to send.
+    const lines = 240;
+    const line = JSON.stringify({ type: 'filler', text: 'x'.repeat(50_000) }) + '\n';
+    const agent = await fakeAgent(`
+import { existsSync } from 'node:fs';
+const line = ${JSON.stringify(line)};
+let left = ${lines};
+const write = () => { while (left-- > 0) if (!process.stdout.write(line)) return void process.stdout.once('drain', write); };
+process.stderr.write('started\\n');
+const timer = setInterval(() => { if (existsSync(process.env.FAKE_DIR + '/go')) { clearInterval(timer); write(); } }, 10);
+`);
+    const key = newRunHostKey();
+    keys.push(key);
+    const warned = vi.spyOn(log, 'warn');
+    const child = spawnAgentProcess(agent, [], { cwd: tmp.workspace, env: { ...process.env, FAKE_DIR: tmp.root }, stdio: ['pipe', 'pipe', 'pipe'] }, { agent: 'fake', host: { key } });
+    const received: Record<'stdout' | 'stderr', Buffer[]> = { stdout: [], stderr: [] };
+    child.stdout!.on('data', (chunk: Buffer) => received.stdout.push(chunk));
+    child.stderr!.on('data', (chunk: Buffer) => received.stderr.push(chunk));
+    const closed = once(child, 'close');
+    await until(() => received.stderr.length > 0);
+    const dir = join(process.env.LARK_RUN_HOST_DIR!, key);
+    const host = (JSON.parse(readFileSync(join(dir, 'host.json'), 'utf8')) as { pid: number }).pid;
+    // From the moment the agent writes, this process does nothing, as a bridge whose event loop is held up does,
+    // until the host has given up waiting for it to read: a host leaves two seconds after its agent, sent or not.
+    writeFileSync(join(tmp.root, 'go'), '');
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 15_000;
+    while (alive(host) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 50);
+    expect(alive(host)).toBe(false);
+    expect(await closed).toEqual([0, null]);
+    const stdout = Buffer.concat(received.stdout).toString('utf8');
+    expect(stdout.length).toBe(lines * line.length);
+    expect(stdout.endsWith(line)).toBe(true);
+    expect(Buffer.concat(received.stderr).toString('utf8')).toBe('started\n');
+    // The connection had not delivered it all: the rest came from the journal.
+    expect(warned.mock.calls.filter(call => call[1] === 'output-read-from-journal')).toMatchObject([['run-host', 'output-read-from-journal', { key, bytes: expect.any(Number) }]]);
+    expect((warned.mock.calls.find(call => call[1] === 'output-read-from-journal')![2] as { bytes: number }).bytes).toBeGreaterThan(lines * line.length / 2);
+    warned.mockRestore();
+  }, 30_000);
 });

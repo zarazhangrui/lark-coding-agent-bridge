@@ -131,13 +131,22 @@ export function startProcessRun(input: {
   });
   async function* events(): AsyncGenerator<AgentEvent> {
     try {
-      for await (const line of readJsonLines(child.stdout.iterator({ destroyOnReturn: false }))) {
+      const end = { unterminated: false };
+      let lines = 0;
+      for await (const line of readJsonLines(child.stdout.iterator({ destroyOnReturn: false }), end)) {
         if (!line.trim()) continue;
+        lines++;
         let value: unknown;
         try { value = JSON.parse(line); }
-        catch {
+        catch (error) {
           if (!input.strictJson) continue;
-          runtimeError = new Error(`${input.agent} emitted invalid JSON`);
+          // A record the end of the output cut off is the exit of the agent, or of its host, before the output was
+          // through; a whole line that is not a record is something the agent wrote. The failure says which in fixed
+          // words, as its text is matched for what kind of failure it is; what the line was goes to the log.
+          runtimeError = new Error(`${input.agent} emitted invalid JSON: ${end.unterminated ? 'its output ended in the middle of a record' : 'a line of its output is not a record'}`);
+          log.warn('agent', 'invalid-json', { agent: input.agent, pid: child.pid, ...(hosted ? { runHost: hosted.key } : {}), line: lines, chars: line.length,
+            unterminated: end.unterminated, head: line.slice(0, 160), ...(line.length > 160 ? { tail: line.slice(-160) } : {}),
+            parse: (error instanceof Error ? error.message : String(error)).slice(0, 200), exitCode: child.exitCode, signal: child.signalCode });
           terminateChild(child, 'SIGKILL');
           break;
         }

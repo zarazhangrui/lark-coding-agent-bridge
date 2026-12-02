@@ -2,13 +2,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PiAdapter } from '../../src/agent/pi/adapter';
 import { PiSdkAdapter } from '../../src/agent/pi-sdk/adapter';
 import { newRunHostKey, probeRunHost, readRunHostInput } from '../../src/agent/run-host';
 import { isolateRunHosts } from '../helpers/run-hosts';
 import { buildBridgeSystemPrompt } from '../../src/channels/lark/system-prompt';
 import type { AgentEvent } from '../../src/agent/types';
+import { log } from '../../src/core/logger';
 import { ModelProviderRegistry } from '../../src/model-provider/provider';
 import { setModelGateTarget } from '../../src/model-gate/location';
 
@@ -206,6 +207,28 @@ describe('PiAdapter process contract', () => {
       }),
     ]);
     expect((output[1] as { message: string }).message).toContain('provider down');
+  });
+
+  it.each([
+    // The process ended inside a record: its last line has no end.
+    ['its output ended in the middle of a record', '{"type":"agent_end","messages":[{"role":"assistant","content":"HTTP 429 unauthorized', true],
+    // A whole line that is not a record.
+    ['a line of its output is not a record', 'warning: something printed to stdout, HTTP 429 unauthorized\n', false],
+  ])('fails closed on output that is not JSON, says whether %s, and logs what the line was', async (said, raw, unterminated) => {
+    const harness = await createFakePi(
+      [{ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'partial' } }],
+      { rawThenExit: raw },
+    );
+    dirs.push(harness.dir);
+    const warned = vi.spyOn(log, 'warn');
+    try {
+      const events = await collect((await new PiAdapter({ binary: harness.binary }).prepareRun({ runId: 'pi-cut', prompt: 'cut', cwd: harness.dir })).start().events);
+      // The text of the failure is matched for its kind, so it carries none of the line: this one would read as a
+      // rate limit or a rejected key.
+      expect(events.at(-1)).toEqual({ type: 'error', message: `pi runtime error: pi emitted invalid JSON: ${said}`, terminationReason: 'failed', failureKind: 'runtime' });
+      expect(warned.mock.calls.filter(call => call[1] === 'invalid-json')).toEqual([['agent', 'invalid-json', expect.objectContaining({
+        agent: 'pi', line: 3, chars: raw.trimEnd().length, unterminated, head: raw.trimEnd(), parse: expect.any(String) })]]);
+    } finally { warned.mockRestore(); }
   });
 
   it('lets Pi flush trailing output after the consumer stops at done', async () => {
@@ -577,6 +600,8 @@ async function createFakePi(
     exitCode?: number;
     stderr?: string;
     trailingBytes?: number;
+    /** Written as it is after the lines, before the process exits with 0. */
+    rawThenExit?: string;
     sessionId?: string;
     steerLines?: unknown[];
   } = {},
@@ -615,6 +640,7 @@ async function createFakePi(
     options.exitCode !== undefined
       ? `      process.stderr.write(${JSON.stringify(options.stderr ?? '')}); process.exit(${options.exitCode});`
       : '',
+    options.rawThenExit !== undefined ? `      process.stdout.write(${JSON.stringify(options.rawThenExit)}, () => process.exit(0));` : '',
     '    });',
     '  } else if (command.type === "steer") {',
     '    out({ id: command.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });',

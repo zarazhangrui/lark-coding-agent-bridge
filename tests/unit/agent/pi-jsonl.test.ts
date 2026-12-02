@@ -20,6 +20,17 @@ describe('PiRunTranslator', () => {
     ]);
   });
 
+  it('tells what the output ended with after its last LF from a line', async () => {
+    const read = async (text: string) => {
+      const end = { unterminated: false };
+      const lines: Array<[string, boolean]> = [];
+      for await (const line of readJsonLines((async function* () { yield Buffer.from(text); })(), end)) lines.push([line, end.unterminated]);
+      return lines;
+    };
+    expect(await read('{"a":1}\n{"b":2}\n')).toEqual([['{"a":1}', false], ['{"b":2}', false]]);
+    expect(await read('{"a":1}\n{"b":')).toEqual([['{"a":1}', false], ['{"b":', true]]);
+  });
+
   it('translates session, streaming text, tools, usage and the terminal event', () => {
     const translator = new PiRunTranslator();
     const events = [

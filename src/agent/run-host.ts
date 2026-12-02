@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -325,6 +325,8 @@ class HostedProcess extends EventEmitter {
   signalCode: NodeJS.Signals | null = null;
   private socket: Socket | undefined;
   private queued: Buffer[] = [];
+  /** Bytes of the agent's output passed on so far; the host's journals hold whatever lies beyond them. */
+  private readonly passed = { stdout: 0, stderr: 0 };
   private ended = false;
   private detachedFromHost = false;
   private detachPromise?: Promise<void>;
@@ -406,8 +408,15 @@ class HostedProcess extends EventEmitter {
         return;
       }
       if (connected) {
-        // The host always sends its exit before closing; anything else means it died.
-        this.finish(this.readExit() ?? { code: null, signal: 'SIGKILL', error: 'run host connection lost' });
+        // A host that recorded its agent's exit leaves two seconds later, whether or not this side has read what it
+        // sent: the connection then closes in the middle of the output, and the journals have the rest. A host that
+        // closed without that record died.
+        const exit = this.readExit();
+        if (exit) {
+          const read = this.readJournals();
+          if (read) log.warn('run-host', 'output-read-from-journal', { key: this.key, bytes: read });
+        }
+        this.finish(exit ?? { code: null, signal: 'SIGKILL', error: 'run host connection lost' });
         return;
       }
       if (existsSync(join(this.dir, 'exit.json'))) { this.replayFinishedHost(); return; }
@@ -419,8 +428,8 @@ class HostedProcess extends EventEmitter {
 
   private receive(type: string, payload: Buffer): void {
     if (this.ended) return;
-    if (type === 'o') this.stdout.write(payload);
-    else if (type === 'e') this.stderr.write(payload);
+    if (type === 'o') { this.passed.stdout += payload.length; this.stdout.write(payload); }
+    else if (type === 'e') { this.passed.stderr += payload.length; this.stderr.write(payload); }
     else if (type === 'x') this.finish(JSON.parse(payload.toString('utf8')) as HostExit);
     // The previous bridge process ended the agent's input; later input cannot be delivered.
     else if (type === 'r' && (JSON.parse(payload.toString('utf8')) as { stdinClosed?: boolean }).stdinClosed) this.stdin.destroy();
@@ -428,10 +437,29 @@ class HostedProcess extends EventEmitter {
 
   /** The agent finished while no bridge was attached; its journals hold the whole run. */
   private replayFinishedHost(): void {
-    for (const [name, stream] of [['stdout', this.stdout], ['stderr', this.stderr]] as const) {
-      try { stream.write(readFileSync(join(this.dir, name))); } catch { /* empty journal */ }
-    }
+    this.readJournals();
     this.finish(this.readExit() ?? { code: null, signal: 'SIGKILL', error: 'run host exit record unreadable' });
+  }
+
+  /** Passes on the output the journals hold beyond what the connection delivered, and returns how many bytes that was. */
+  private readJournals(): number {
+    let total = 0;
+    for (const name of ['stdout', 'stderr'] as const) {
+      let journal: number | undefined;
+      try {
+        journal = openSync(join(this.dir, name), 'r');
+        for (;;) {
+          const chunk = Buffer.allocUnsafe(1 << 20);
+          const read = readSync(journal, chunk, 0, chunk.length, this.passed[name]);
+          if (read <= 0) break;
+          this.passed[name] += read;
+          total += read;
+          this[name].write(chunk.subarray(0, read));
+        }
+      } catch { /* no journal, or it went with the run */ }
+      finally { if (journal !== undefined) closeSync(journal); }
+    }
+    return total;
   }
 
   private readExit(): HostExit | undefined {
