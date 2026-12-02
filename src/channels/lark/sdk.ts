@@ -130,3 +130,18 @@ export function createProfileChannel(cfg: AppConfig, larkAuth: LarkProfileAuth, 
 
   return createLarkChannel(opts);
 }
+
+/**
+ * Replace a connected channel's WebSocket and nothing else: its handlers, bot
+ * identity, dedup state and REST client stay as they are, so whatever is
+ * running on the channel keeps running. This is the routine the SDK's own
+ * keepalive recovers with. The SDK does not type it as public, so a version
+ * that drops it is named here instead of failing as a missing method.
+ */
+export async function reconnectSocket(channel: LarkChannel): Promise<void> {
+  const target = channel as unknown as { forceReconnect?: () => Promise<void> };
+  if (typeof target.forceReconnect !== 'function') {
+    throw new Error('@larksuite/channel has no forceReconnect: cannot replace the WebSocket in place');
+  }
+  await target.forceReconnect();
+}

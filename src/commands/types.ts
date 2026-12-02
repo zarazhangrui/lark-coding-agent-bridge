@@ -158,11 +158,10 @@ export interface Controls {
   ownerRefreshedAt?: number;
   ownerRefreshError?: string;
   refreshOwner(): Promise<void>;
-  /** Restart the bridge in-process: disconnect WS, kill claude runs and
-   * reconnect. `config: 'reload'` (default) applies the config file, including
-   * reconnect/restart-class settings; `'running'` keeps the running config
-   * (keepalive recovery must not apply unrelated edits). */
-  restart(opts?: { wait?: boolean; config?: 'reload' | 'running' }): Promise<void>;
+  /** Restart the bridge in-process: rebuild the channel from the config file
+   * (the only way reconnect-class settings take effect), which stops its runs
+   * and workflows. Not for connection recovery: that replaces the socket only. */
+  restart(opts?: { wait?: boolean }): Promise<void>;
   /** Re-read the config file and reconcile this profile; see config/settings.ts
    * for what applies live. Resolves after the change has been applied. */
   applyConfig?(trigger: ConfigTrigger, options?: { force?: boolean }): Promise<ConfigApplyReport>;

@@ -37,7 +37,7 @@ import { PendingQueue, type PendingMessage } from './pending-queue';
 import { UserQuestions } from './question-cards';
 import { runAgentBatch, type LarkRunServices } from './run';
 import { ScopeRunMemory } from '../../runtime/scope-run-memory';
-import { createProfileChannel } from './sdk';
+import { createProfileChannel, reconnectSocket } from './sdk';
 import { LarkTurnRunner, type TurnDispatchOptions } from './turn-runner';
 import { ConversationTurns } from '../../runtime/turns';
 import { LarkUserReads } from './user-read';
@@ -191,6 +191,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
   };
   controls.channel = channelControls;
 
+  const connectionLog = connectionLogHandlers();
   channel.on({
     message: async (msg) => {
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
@@ -241,7 +242,7 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
         }).catch((err) => log.fail('comment', err));
       }).catch((err) => log.fail('comment', err));
     },
-    ...connectionLogHandlers(),
+    ...connectionLog,
   });
 
   await channel.connect();
@@ -292,8 +293,13 @@ export async function startLarkChannel(deps: StartChannelDeps): Promise<BridgeCh
     // Never probe through the same long-lived dispatcher as the channel: a
     // timed-out proxy/socket can otherwise make recovery invisible forever.
     probe: () => probeLarkEndpoint(probeDomain, cfg.channels?.lark?.network),
-    // Recovery reconnects with the running config; file edits apply via reload.
-    forceReconnect: () => controls.restart({ config: 'running' }),
+    // Recovery replaces the socket under everything that runs on this channel.
+    // Rebuilding the channel (`controls.restart`) would stop every run and
+    // workflow for what is only a dropped connection.
+    forceReconnect: async () => {
+      await reconnectSocket(channel);
+      connectionLog.reconnected();
+    },
   });
 
   return {

@@ -180,7 +180,7 @@ proxy = "http://proxy.example:3128"
 
 Bridge SDK REST and WebSocket connections, native COT create/update/complete, tenant token requests, credential checks, H5 authentication and keepalive probes use the same policy. Each profile has its own HTTP clients; this does not change the global Node dispatcher, other channels, model-provider traffic, `lark-cli`, or agent subprocesses. No `NODE_OPTIONS` proxy shim is needed. The native request layer reports error codes such as `UND_ERR_CONNECT_TIMEOUT` without including request bodies or proxy credentials.
 
-Network settings are captured when the profile's transport starts. They are reconnect-class: reload keeps the active network settings and lists `channels.lark.network` as pending until `/reconnect` (or a profile restart). Automatic keepalive reconnects reuse the running settings and never apply pending edits. `config show --sources` displays the source of each network field. A failed COT create is still not blindly retried, because an uncertain response can mean the server already created the bubble.
+Network settings are captured when the profile's transport starts. They are reconnect-class: reload keeps the active network settings and lists `channels.lark.network` as pending until `/reconnect` (or a profile restart). Automatic keepalive reconnects replace only the WebSocket: they reuse the running settings, never apply pending edits, and leave running agents and workflows alone. `config show --sources` displays the source of each network field. A failed COT create is still not blindly retried, because an uncertain response can mean the server already created the bubble.
 
 ## Model gate
 

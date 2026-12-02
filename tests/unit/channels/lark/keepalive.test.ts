@@ -45,6 +45,88 @@ describe('Lark keepalive', () => {
     expect(forceReconnect).not.toHaveBeenCalled();
     keepalive.stop();
   });
+
+  it('lets a reconnect finish before it judges the connection again', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const forceReconnect = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const probe = vi.fn(async () => true);
+    const keepalive = startKeepalive({
+      channel: disconnectedChannel(),
+      domain: 'https://open.feishu.cn',
+      probe,
+      forceReconnect,
+    });
+
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(forceReconnect).toHaveBeenCalledTimes(1);
+
+    // The socket being replaced still reads as down; that must not start a second reconnect.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(forceReconnect).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    finish();
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(forceReconnect).toHaveBeenCalledTimes(2);
+    keepalive.stop();
+  });
+
+  it('does nothing about a connection once it is stopped, even mid-probe', async () => {
+    vi.useFakeTimers();
+    let answer!: (reachable: boolean) => void;
+    const probe = vi.fn(async () => true);
+    const forceReconnect = vi.fn(async () => {});
+    const keepalive = startKeepalive({
+      channel: disconnectedChannel(),
+      domain: 'https://open.feishu.cn',
+      probe,
+      forceReconnect,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    probe.mockImplementationOnce(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    keepalive.stop();
+    answer(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(forceReconnect).not.toHaveBeenCalled();
+  });
+
+  it('leaves alone a socket that came back while the probe was out', async () => {
+    vi.useFakeTimers();
+    let state = 'reconnecting';
+    const channel = { getConnectionStatus: () => ({ state, reconnectAttempts: 1 }) } as unknown as LarkChannel;
+    const probe = vi.fn(async () => true);
+    const forceReconnect = vi.fn(async () => {});
+    const keepalive = startKeepalive({ channel, domain: 'https://open.feishu.cn', probe, forceReconnect });
+    await vi.advanceTimersByTimeAsync(30_000);
+    probe.mockImplementationOnce(async () => { state = 'connected'; return true; });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(forceReconnect).not.toHaveBeenCalled();
+    keepalive.stop();
+  });
+
+  it('keeps watching after a reconnect fails', async () => {
+    vi.useFakeTimers();
+    const forceReconnect = vi.fn(async () => { throw new Error('handshake did not complete'); });
+    const keepalive = startKeepalive({
+      channel: disconnectedChannel(),
+      domain: 'https://open.feishu.cn',
+      probe: async () => true,
+      forceReconnect,
+    });
+
+    await vi.advanceTimersByTimeAsync(90_000);
+
+    expect(forceReconnect).toHaveBeenCalledTimes(2);
+    keepalive.stop();
+  });
 });
 
 function disconnectedChannel(): LarkChannel {

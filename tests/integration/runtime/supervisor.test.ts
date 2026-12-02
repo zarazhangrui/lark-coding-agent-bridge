@@ -233,14 +233,14 @@ describe('Supervisor', () => {
     expect(sup.isOnline('claude')).toBe(true);
   });
 
-  it('reconnects with the running config for recovery and with the file for /reconnect', async () => {
+  it('applies reconnect-class settings from the file on /reconnect', async () => {
     await sup.startProfile('claude');
     const configPath = join(root, 'config.json');
     const next = (await loadRootConfig(configPath))!;
     next.profiles.claude = { ...next.profiles.claude!, accounts: { app: app('cli_z') } };
     await saveRootConfig(next, configPath);
 
-    await sup.controlsFor('claude')!.restart({ config: 'running' });
+    await sup.controlsFor('claude')!.applyConfig!('command', { force: true });
     expect(sup.list()[0]).toMatchObject({ profile: 'claude', appId: 'cli_a' });
     expect(sup.controlsFor('claude')!.configStatus?.pending.map((c) => c.label)).toEqual(['accounts.app.id']);
 

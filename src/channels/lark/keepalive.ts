@@ -45,7 +45,10 @@ export interface KeepaliveDeps {
    */
   probe?: () => Promise<boolean>;
   request?: typeof fetch;
-  /** Force-reconnect callback. Bridge uses `controls.restart`. */
+  /**
+   * Re-establish the WebSocket. It must replace the connection only: runs,
+   * queues and workflows on the channel are not part of a connection recovery.
+   */
   forceReconnect: () => Promise<void>;
 }
 
@@ -59,6 +62,7 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
   let lastTick = 0;
   let consecutiveDown = 0;
   let networkDownTicks = 0;
+  let reconnecting = false;
   let stopped = false;
 
   const tick = async (): Promise<void> => {
@@ -79,6 +83,9 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
       return;
     }
     lastTick = now;
+    // A reconnect can outlast a tick, and the socket it is replacing reads as
+    // down until it finishes; judge the connection again once it has.
+    if (reconnecting) return;
 
     const status = channel.getConnectionStatus();
     if (!status) {
@@ -104,6 +111,11 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
     } catch {
       // A probe failure is an outage signal, not a keepalive failure.
     }
+    // Stopped while probing: the channel is closed or being replaced, and a
+    // socket opened on it now would take events from the channel that follows.
+    if (stopped) return;
+    // The SDK's own retry got through while probing: nothing is stuck.
+    if (channel.getConnectionStatus()?.state === 'connected') return;
     if (!reachable) {
       networkDownTicks++;
       // Rate-limit log: first hit + every NETWORK_DOWN_LOG_EVERY ticks.
@@ -133,10 +145,14 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
       log.warn('keepalive', 'force-reconnect', { state: status.state });
       reportMetric('ws_reconnect', 1, { kind: 'keepalive' });
       consecutiveDown = 0;
+      reconnecting = true;
       try {
         await forceReconnect();
       } catch (err) {
-        log.fail('keepalive', err, { step: 'force-reconnect' });
+        // A channel closed mid-reconnect abandons the attempt; that is not a failure.
+        if (!stopped) log.fail('keepalive', err, { step: 'force-reconnect' });
+      } finally {
+        reconnecting = false;
       }
     }
   };

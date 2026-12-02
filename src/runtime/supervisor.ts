@@ -286,10 +286,10 @@ class ManagedProfile {
         // `/exit` from chat stops THIS profile's channel; the supervisor lives on.
         self.onExitCommand(self.profile);
       },
-      async restart(opts) {
+      async restart() {
         const previousAuth = self.larkAuth;
         try {
-          await self.restart(opts?.config ?? 'reload');
+          await self.restart();
           await self.onRuntimeChange();
         } finally {
           if (previousAuth !== self.larkAuth) await previousAuth.close();
@@ -307,12 +307,12 @@ class ManagedProfile {
   }
 
   /**
-   * Connect-before-disconnect reconnect for this profile. `reload` applies the
-   * config file (the only way reconnect-class settings take effect); `running`
-   * reconnects with what is already running, so a keepalive recovery cannot
-   * pick up unrelated edits behind the user's back.
+   * Connect-before-disconnect rebuild of this profile's channel from the config
+   * file — the only way reconnect-class settings take effect. The old channel's
+   * runs and workflows stop with it, so this is for a deliberate reconnect; a
+   * dropped connection is recovered inside the channel without coming here.
    */
-  private async restart(config: 'reload' | 'running' = 'reload'): Promise<void> {
+  private async restart(): Promise<void> {
     if (this.restarting) return;
     this.restarting = true;
     let nextAppLock: AcquiredRuntimeLock | undefined;
@@ -323,32 +323,26 @@ class ManagedProfile {
       this.controls.channel?.pausePendingInput();
       pendingPaused = true;
       await this.controls.channel?.flushPendingInput();
-      const nextRuntime = config === 'running'
-        ? { cfg: this.controls.cfg, profileConfig: this.controls.profileConfig, appPaths: this.appPaths, modelServices: this.modelServices }
-        : await resolveProfileRuntime({
-          config: this.configPath,
-          profile: this.appPaths.profile,
-          allowBootstrap: false,
-        });
+      const nextRuntime = await resolveProfileRuntime({
+        config: this.configPath,
+        profile: this.appPaths.profile,
+        allowBootstrap: false,
+      });
       const next = nextRuntime.cfg;
       if (!isComplete(next)) throw new Error('config incomplete after change');
-      if (config === 'reload') {
-        assertReconnectAgentKindUnchanged(
-          this.execution.defaultAgentKind,
-          nextRuntime.profileConfig.agentKind,
-        );
-      }
-      const nextExecution = config === 'running' ? this.execution : rebuildExecution(larkExecutionOptions({
+      assertReconnectAgentKindUnchanged(
+        this.execution.defaultAgentKind,
+        nextRuntime.profileConfig.agentKind,
+      );
+      const nextExecution = rebuildExecution(larkExecutionOptions({
         profileConfig: nextRuntime.profileConfig,
         appPaths: nextRuntime.appPaths,
         configPath: this.configPath,
         modelServices: nextRuntime.modelServices,
       }), this.scopeExecution);
       const nextLarkAuth = candidateAuth = new LarkProfileAuth(next, nextRuntime.appPaths);
-      if (config === 'reload') {
-        const availability = await checkRuntimeAgentAvailability(nextExecution.defaultAgent());
-        if (!availability.ok) throw availability.error;
-      }
+      const availability = await checkRuntimeAgentAvailability(nextExecution.defaultAgent());
+      if (!availability.ok) throw availability.error;
 
       const appChanged = next.accounts.app.id !== this.cfg.accounts.app.id;
       if (appChanged) {

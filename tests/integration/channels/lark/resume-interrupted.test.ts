@@ -28,6 +28,12 @@ vi.mock('../../../../src/agent/run-host', async (original) => ({
   removeRunHost: (key: string) => { hosts.removed.push(key); },
   sweepRunHosts: async () => {},
 }));
+// The keepalive's timer and network probe stay out of these tests; a test calls what it would do about a stuck socket.
+const keepalive = vi.hoisted(() => ({ recover: undefined as (() => Promise<void>) | undefined }));
+vi.mock('../../../../src/channels/lark/keepalive', async (original) => ({
+  ...await original<typeof import('../../../../src/channels/lark/keepalive')>(),
+  startKeepalive: (deps: { forceReconnect: () => Promise<void> }) => { keepalive.recover = deps.forceReconnect; return { stop() {} }; },
+}));
 import { startChannel } from '../../../../src/channels/lark';
 import { STREAMED_EXECUTION } from '../../../helpers/fake-agent';
 import { FixedExecutionController } from '../../../helpers/fixed-execution';
@@ -157,6 +163,28 @@ describe('turns cut off by a bridge shutdown', () => {
   });
 });
 
+describe('a connection the keepalive recovers', () => {
+  it('gets a new socket under the running turn, which is neither stopped nor replayed', async () => {
+    const h = await harness();
+    const restart = vi.spyOn(h.controls, 'restart');
+    const bridge = await h.start();
+    await bridge.message('跨断线的任务');
+    await vi.waitFor(() => expect(h.agent.options).toHaveLength(1));
+
+    await keepalive.recover!();
+
+    expect(bridge.channel.forceReconnect).toHaveBeenCalledTimes(1);
+    expect(bridge.channel.disconnect).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+    expect(h.agent.stops).toBe(0);
+    h.agent.finish(0);
+    await vi.waitFor(async () => expect(await h.journal()).toEqual([]));
+    expect(h.agent.stops).toBe(0);
+    expect(h.agent.options).toHaveLength(1);
+    expect(JSON.stringify(bridge.channel.sent)).not.toContain('自动续跑');
+  });
+});
+
 class GateAgent implements AgentAdapter {
   readonly id = 'codex';
   readonly displayName = 'Test Codex';
@@ -164,6 +192,7 @@ class GateAgent implements AgentAdapter {
   readonly options: AgentRunOptions[] = [];
   /** Runs started under a host keep going when the bridge stops, like a real hosted agent. */
   hosted = false;
+  stops = 0;
   private finishes: Array<() => void> = [];
   async isAvailable() { return true; }
   finish(index: number) { this.finishes[index]?.(); }
@@ -183,7 +212,7 @@ class GateAgent implements AgentAdapter {
         yield { type: 'final_text', content: 'Finished' };
         yield { type: 'done', terminationReason: 'normal' };
       } },
-      async stop() { finish(); }, async waitForExit() { return true; },
+      stop: async () => { this.stops++; finish(); }, async waitForExit() { return true; },
     };
   }
 }
@@ -231,7 +260,8 @@ async function harness() {
       const handlers: { message?: (msg: NormalizedMessage) => Promise<void>; cardAction?: (evt: CardActionEvent) => Promise<void> } = {};
       const channel = Object.assign(createFakeChannel(), {
         botIdentity: { openId: 'bot', name: 'Test' },
-        on(next: typeof handlers) { Object.assign(handlers, next); }, async connect() {}, async disconnect() {},
+        on(next: typeof handlers) { Object.assign(handlers, next); }, async connect() {},
+        disconnect: vi.fn(async () => {}), forceReconnect: vi.fn(async () => {}),
         async getChatMode() { return 'group'; }, getConnectionStatus() { return { state: 'connected' }; },
       });
       Object.assign(channel.rawClient, { application: { v6: { application: { get: async () => ({ data: { app: { owner: { owner_id: 'owner' } } } }) } } } });
