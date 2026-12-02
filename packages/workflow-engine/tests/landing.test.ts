@@ -284,6 +284,18 @@ describe('landing members\' work on a shared branch', () => {
     expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
   }, 60_000);
 
+  it('runs the checks and the precheck without the workflow binding of whoever started the service', async () => {
+    const h = await fixture();
+    // A service started from an agent's shell holds that agent's binding; a check that calls the workflow CLI would use it.
+    const bound = ['AGENT_WORKFLOW_TOKEN', 'AGENT_WORKFLOW_ENDPOINT', 'AGENT_WORKFLOW_ENDPOINT_FILE'];
+    for (const key of bound) vi.stubEnv(key, 'left-by-an-agent');
+    closes.push(async () => vi.unstubAllEnvs());
+    const unbound = (where: string) => node(`const left=Object.keys(process.env).filter(key=>key.startsWith('AGENT_WORKFLOW_'));if(left.length){console.error('${where}: '+left);process.exit(3)}`);
+    await h.configure([unbound('checks')], { precheck: [unbound('precheck')] });
+    const a = await h.member('a'); await a.commit('a.txt', 'a\n');
+    expect(await a.land()).toMatchObject({ status: 'landed', commits: 1 });
+  }, 60_000);
+
   it('lets the checks print as much as they like and reports the end of it', async () => {
     const h = await fixture();
     const noisy = (code: number | string) => node(`process.stdout.write('x'.repeat(3e6)+'last line');process.stderr.write('e'.repeat(3e6)+'last error');process.exitCode=${code}`);

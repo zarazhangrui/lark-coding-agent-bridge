@@ -32,7 +32,12 @@ const worktreeCommands = new Map<string, Slots>();
 export const CLONE_REMOTE = 'bridge-source';
 /** Where a clone offers the commit the source is about to fetch. */
 const CLONE_PUBLISH_REF = 'refs/bridge-workflow/publish';
-const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' });
+/**
+ * What Git and the checks run with. They are no run of an agent, so they carry none of the bindings of one
+ * (`AGENT_WORKFLOW_*`): a service that was started from an agent's shell still holds that agent's, and a check that
+ * calls the workflow CLI would act under a run that has ended.
+ */
+const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('AGENT_WORKFLOW_'))), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' });
 /**
  * What a check runs with, a precheck in a member's worktree and the checks on a train alike. Its Git commands that
  * only read, `git status` above all, leave the index unlocked: by default they lock it to save what they refreshed,
