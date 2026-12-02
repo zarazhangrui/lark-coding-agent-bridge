@@ -158,6 +158,11 @@ export type DomainEvent =
   | { type: 'claim_renewed'; claimId: string; leaseUntil: number }
   /** A host restart interrupted the claim's turn: the claim waits until `until` for its member's next attempt. */
   | { type: 'claim_held'; claimId: string; until: number }
+  /**
+   * The landing queue returned the item's commits for the third time in a row: the claim keeps the item for its
+   * member's next attempt, without the submission, until `until`.
+   */
+  | { type: 'claim_returned'; claimId: string; until: number }
   /** The member handed the item's commits to the landing queue and went on; the engine holds the claim until the queue answers. */
   | { type: 'claim_submitted'; claimId: string; landing: NonNullable<WorkClaim['landing']> }
   /** The member's next attempt took over the claim a restart had left held. */

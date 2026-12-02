@@ -1891,6 +1891,80 @@ describe('submit_work', () => {
       expect(h.item().landing).toBeUndefined();
     });
 
+    it('counts a head the queue returned again and again, and keeps the third for the member\'s next turn', async () => {
+      const h = queue();
+      const request = await h.start('ws-1');
+      const answer = (at: number, status: string) => h.answers[at]!.resolve({ status, targetRef: 'refs/heads/x', targetCommit: 'aaa', headCommit: 'bbb' });
+      const first = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, first, 'submit-1', 'aaa', 'bbb');
+      answer(0, 'conflict');
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'pending', assignee: 'fixer', landing: { status: 'conflict', headCommit: 'bbb', attempts: 1, commits: 'aaa..bbb' } }));
+      expect(h.item().landing!.last).toBeUndefined();
+      const second = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, second, 'submit-2', 'aaa', 'bbb');
+      answer(1, 'check_failed');
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'pending', assignee: 'fixer', landing: { status: 'check_failed', headCommit: 'bbb', attempts: 2 } }));
+      // The third answer to the same head takes the item out of the landing queue: it stays the member's, and the claim
+      // is held for the attempt that comes next, which takes the commits over where they were submitted.
+      const third = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, third, 'submit-3', 'aaa', 'bbb');
+      answer(2, 'conflict');
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'claimed', landing: { status: 'returned', last: 'conflict', headCommit: 'bbb', attempts: 3, commits: 'aaa..bbb' } }));
+      expect(h.item().assignee).toBeUndefined();
+      const held = h.state().workQueue!.claims.find(claim => claim.id === third.claimId)!;
+      expect(held).toMatchObject({ status: 'active', heldUntil: expect.any(Number) });
+      expect(held.landing).toBeUndefined();
+      // The turn that submitted it is not handed the claim back: it is for the next attempt, which takes it over.
+      expect(await h.send(request, 'claim_work')).toBeNull();
+      await h.finish(request);
+      await h.kernel.scriptAgent('submit-test', h.state().workflowId, h.state().script!.runId, { key: 'turn-2', member: 'fixer', prompt: 'Fix a bug', workspace: 'ws-1' });
+      await vi.waitFor(async () => { await h.kernel.tick(); expect(h.requests).toHaveLength(2); });
+      const next = h.requests[1]!;
+      const adopted = await h.send(next, 'claim_work') as Taken;
+      expect(adopted.claimId).toBe(third.claimId);
+      expect(h.state().workQueue!.claims.find(claim => claim.id === third.claimId)!.heldUntil).toBeUndefined();
+      // The same head is refused before it joins the queue; a rebase or a change is a different head, and goes through.
+      const refused = h.send(next, 'submit_work', { operationId: 'submit-same', claimId: third.claimId, generation: third.generation });
+      const at = h.lands.length;
+      await vi.waitFor(() => expect(h.lands).toHaveLength(at + 1));
+      let refusedWith: unknown;
+      try { h.lands[at]!.submitted!(joined('aaa', 'bbb')); } catch (thrown) { refusedWith = thrown; }
+      expect(String(refusedWith)).toContain('returned these commits three times in a row');
+      h.answers[at]!.reject(refusedWith);
+      await expect(refused).rejects.toThrow('three times in a row');
+      const repair = await h.handOff(next, adopted, 'submit-fixed', 'aaa', 'ccc');
+      expect(repair).toMatchObject({ status: 'submitted', headCommit: 'ccc' });
+      h.answers[at + 1]!.resolve({ status: 'landed', targetRef: 'refs/heads/x', headCommit: 'ddd', commits: 1 });
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'completed' }));
+      expect(h.item().landing).toBeUndefined();
+    });
+
+    it('gives an item nobody came back to repair to the whole queue when the time it was given passes', async () => {
+      const h = queue();
+      const request = await h.start('ws-1');
+      const answer = (at: number) => h.answers[at]!.resolve({ status: 'conflict', targetRef: 'refs/heads/x', targetCommit: 'aaa', headCommit: 'bbb' });
+      const first = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, first, 'submit-1', 'aaa', 'bbb'); answer(0);
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ landing: { attempts: 1 } }));
+      const second = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, second, 'submit-2', 'aaa', 'bbb'); answer(1);
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ landing: { attempts: 2 } }));
+      const third = await h.send(request, 'claim_work') as Taken;
+      await h.handOff(request, third, 'submit-3', 'aaa', 'bbb'); answer(2);
+      await vi.waitFor(() => expect(h.item()).toMatchObject({ status: 'claimed', landing: { status: 'returned' } }));
+      // The member's turn ends without it coming back. The claim outlives the turn; once the time it was given passes,
+      // the item is anyone's rather than that member's alone.
+      await h.finish(request);
+      h.advance(30 * 60_000 + 1_000); await h.kernel.tick();
+      expect(h.item()).toMatchObject({ status: 'pending', error: expect.stringContaining('did not come back to repair them') });
+      expect(h.item().assignee).toBeUndefined();
+      expect(h.state().workQueue!.claims.find(claim => claim.id === third.claimId)!.status).toBe('cancelled');
+      await h.kernel.scriptAgent('submit-test', h.state().workflowId, h.state().script!.runId, { key: 'turn-other', member: 'other', prompt: 'Fix a bug', workspace: 'ws-2' });
+      await vi.waitFor(async () => { await h.kernel.tick(); expect(h.requests.some(found => h.state().agents!.find(agent => agent.agentId === found.task.agentId)?.key === 'other')).toBe(true); });
+      const other = h.requests.find(found => h.state().agents!.find(agent => agent.agentId === found.task.agentId)?.key === 'other')!;
+      expect((await h.send(other, 'claim_work') as Taken).item.key).toBe('bug-1');
+    });
+
     it('hands the member what the queue turned back before what it gave back itself, and names the queue to whoever cancels what it holds', async () => {
       const h = queue();
       const request = await h.start('ws-1'); await h.enqueue('bug-2');

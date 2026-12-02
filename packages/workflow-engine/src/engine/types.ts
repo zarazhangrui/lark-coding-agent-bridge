@@ -472,6 +472,12 @@ export interface WorkLandingReturn {
   reason?: string;
   /** The member's commits as `base..head`: claim_work puts them into the worktree of whoever takes the item again. */
   commits: string;
+  /** The head the queue answered; with `attempts`, the head that was returned `conflict` or `check_failed` again and again. */
+  headCommit?: string;
+  /** How many times in a row the queue answered this same head with `conflict` or `check_failed`. */
+  attempts?: number;
+  /** The answer `status` stands for when it is `returned`: `conflict` or `check_failed`, the third answer to that head. */
+  last?: string;
   /** The landing report, with long command output cut to its end. */
   report?: unknown;
 }

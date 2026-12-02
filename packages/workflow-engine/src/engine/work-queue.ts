@@ -567,11 +567,12 @@ export function expireWorkClaims(state: WorkflowView, now: number, held: (claim:
 
 /**
  * Returns the claims of a turn, or of every turn, to the queue. `counted`: the turn broke down by itself (see
- * `endClaim`). A claim the landing queue holds (`landing`) does not end with the turn that submitted it.
+ * `endClaim`). A claim the landing queue holds (`landing`), or one held for the member's next attempt, does not end
+ * with the turn that had it: it is answered by the queue, or taken over when the member comes back.
  */
 export function releaseWorkClaims(state: WorkflowView, now: number, reason: string, taskId?: string, attemptId?: string, counted = false): void {
   for (const claim of state.workQueue?.claims ?? []) {
-    if (claim.landing && taskId) continue;
+    if (taskId && (claim.landing || claim.heldUntil !== undefined)) continue;
     if (claim.status === 'active' && (!claim.frozen || attemptId === claim.attemptId)
       && (!taskId || claim.taskId === taskId) && (!attemptId || claim.attemptId === attemptId)) {
       endClaim(state, claim, now, 'cancelled', reason, true, counted);
@@ -604,7 +605,13 @@ export function holdWorkClaims(state: WorkflowView, until: number): void {
 export function abandonHeldClaims(state: WorkflowView, now: number): ClaimView[] {
   const abandoned = state.workQueue?.claims.filter(claim => claim.status === 'active' && claim.heldUntil !== undefined && claim.heldUntil <= now
     && !state.tasks.some(task => task.agentId === claim.agentId && task.status === 'queued')) ?? [];
-  for (const claim of abandoned) endClaim(state, claim, now, 'cancelled', 'Bridge restarted and the member did not resume its turn', true);
+  for (const claim of abandoned) {
+    // What kept the claim says why nobody came back for it: a restart, or commits the landing queue returned three times.
+    const returned = itemById(state, claim.itemId).landing?.status === 'returned';
+    endClaim(state, claim, now, 'cancelled', returned
+      ? 'The landing queue returned the item\'s commits three times in a row and the member did not come back to repair them'
+      : 'Bridge restarted and the member did not resume its turn', true);
+  }
   return abandoned;
 }
 
@@ -816,6 +823,11 @@ export function holdClaim(state: WorkflowView, task: TaskView, attemptId: string
 const SUBMITTED_LEASE_MS = 600_000;
 const SUBMISSION_LOST = 'The landing queue lost this submission before it had an answer (the bridge restarted, or the queue failed). The commits are untouched: claim_work puts them back into your worktree; submit them again.';
 
+/** How many times in a row the landing queue takes the same head back before the item leaves it: a submission nobody repairs does not get anywhere by riding again. */
+const TURNED_BACK_LIMIT = 3;
+/** How long the claim of an item the queue returned keeps it for the member's next attempt, before the item returns to the whole queue. */
+const RETURNED_CLAIM_MS = 30 * 60_000;
+
 /** A landing report as an item keeps it: long text is cut to its end, where a command that failed says why. */
 function clipped(report: unknown): unknown {
   for (let keep = 8000; ; keep = Math.floor(keep / 2)) {
@@ -828,18 +840,43 @@ function clipped(report: unknown): unknown {
  * Returns an item whose commits the landing queue did not land to the member that submitted them: the item is that
  * member's again (it is handed out to it before other work), keeps what the queue answered, and the member is told.
  * It does not use up an attempt: the member did not give the item up.
+ *
+ * A head the queue answered `conflict` or `check_failed` `TURNED_BACK_LIMIT` times in a row is where handing it back
+ * stops helping: the item leaves the queue, and the claim keeps it for the member's next attempt, which rebases or
+ * changes the commits before submitting again. The same head is refused after that (see `submitClaim`); an item
+ * nobody comes back to returns to the whole queue like a claim a restart left held.
  */
 function turnBack(state: WorkflowView, claim: ClaimView, now: number, back: { status: string; reason?: string; report?: unknown }): void {
   const { targetCommit, headCommit } = claim.landing!, commits = `${targetCommit}..${headCommit}`;
   const item = itemById(state, claim.itemId), member = state.agents?.find(agent => agent.agentId === claim.agentId)?.key;
   const reason = back.reason?.trim().slice(0, 2000);
-  const returned: WorkLandingReturn = { at: now, status: back.status, ...(reason ? { reason } : {}), commits, ...(back.report === undefined ? {} : { report: clipped(back.report) }) };
-  endClaim(state, claim, now, 'released', `The landing queue turned back the commits ${commits} (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}`, true);
-  // After the claim has ended: the item moved, and did not come round with nothing done.
-  emit(state, { type: 'work_updated', itemId: item.id, ...(member ? { assignee: member } : {}), landing: returned, at: now });
+  // Only a train's answer to commits it could not land says anything about the head: a withdrawal or a loss does not,
+  // and starts the count over.
+  const failed = back.status === 'conflict' || back.status === 'check_failed';
+  const previous = item.landing;
+  const attempts = failed ? (previous?.headCommit === headCommit ? (previous.attempts ?? 1) + 1 : 1) : undefined;
+  const returnedAgain = attempts !== undefined && attempts >= TURNED_BACK_LIMIT;
+  const returned: WorkLandingReturn = { at: now, status: returnedAgain ? 'returned' : back.status, ...(reason ? { reason } : {}), commits,
+    ...(attempts === undefined ? {} : { headCommit, attempts }), ...(returnedAgain ? { last: back.status } : {}),
+    ...(back.report === undefined ? {} : { report: clipped(back.report) }) };
+  if (returnedAgain) {
+    // The claim stays with the member, so the item is nobody else's: its next attempt adopts the claim and takes the
+    // commits over where they were submitted.
+    emit(state, { type: 'claim_returned', claimId: claim.id, until: now + RETURNED_CLAIM_MS });
+    // No assignee: once the time to come back has passed, the item is the queue's again rather than this member's alone.
+    emit(state, { type: 'work_updated', itemId: item.id, assignee: null, landing: returned, at: now });
+  } else {
+    endClaim(state, claim, now, 'released', `The landing queue turned back the commits ${commits} (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}`, true);
+    // After the claim has ended: the item moved, and did not come round with nothing done.
+    emit(state, { type: 'work_updated', itemId: item.id, ...(member ? { assignee: member } : {}), landing: returned, at: now });
+  }
   capacity(state, returned);
-  if (member && item.status === 'pending') tellMember(state, member, `The landing queue turned back the commits you submitted for work item "${item.key}" (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}. `
-    + `The item is yours again: finish what you are doing, then claim_work hands it to you before other work, with what the queue answered in item.landing. claim_work puts your commits ${commits} back into your worktree.`, now);
+  if (member && (item.status === 'pending' || returnedAgain)) tellMember(state, member, returnedAgain
+    ? `The landing queue returned the commits you submitted for work item "${item.key}" (${back.status}) three times in a row without landing them. `
+      + `The item stays yours, but it is out of the landing queue: rebase it onto the landing branch or change what it does before submitting again; the same head will not be taken a fourth time. `
+      + `If you do not come back within 30 minutes, the item returns to the queue.`
+    : `The landing queue turned back the commits you submitted for work item "${item.key}" (${back.status})${reason ? ': ' + reason.split('\n')[0]!.slice(0, 300) : ''}. `
+      + `The item is yours again: finish what you are doing, then claim_work hands it to you before other work, with what the queue answered in item.landing. claim_work puts your commits ${commits} back into your worktree.`, now);
 }
 
 /** What a submission is answered once the landing queue holds it, and the claim the engine holds for it from then on. */
@@ -863,6 +900,13 @@ function submission(state: WorkflowView, args: Record<string, unknown>): ClaimVi
 export function submitClaim(state: WorkflowView, task: TaskView, attemptId: string, args: Record<string, unknown>, now: number,
   landing: SubmittedCommits, worktree: string, kept: SubmissionKept = {}): Submitted {
   const operationId = scriptText(args.operationId, 'operationId', 160);
+  // The same head the queue returned three times is not taken again: a rebase or a change makes a different head, and
+  // a submission that is neither would only ride back to the same answer.
+  const taking = typeof args.claimId === 'string' ? state.workQueue?.claims.find(found => found.id === args.claimId) : undefined;
+  const answered = taking && itemById(state, taking.itemId).landing;
+  if (answered?.status === 'returned' && answered.headCommit === landing.headCommit && (answered.attempts ?? 0) >= TURNED_BACK_LIMIT) {
+    throw new Error('The landing queue returned these commits three times in a row; it will not take the same head again. Rebase them onto the landing branch or change them, then submit again');
+  }
   const claim = ownedClaim(state, task, attemptId, args, now), item = itemById(state, claim.itemId);
   if ((state.workQueue?.operations ?? []).length >= WORK_MAX_OPERATIONS) throw new Error('Work operation limit reached');
   // The result is kept as the item will take it, so one it cannot take is refused before the commits join the queue.
@@ -1013,7 +1057,8 @@ export function frontSubmission(state: WorkflowView, itemId: string, reason: str
 }
 
 export function workContext(state: WorkflowView, task: TaskView): unknown {
-  const claim = state.workQueue?.claims.find(claim => claim.status === 'active' && !claim.landing && claim.taskId === task.taskId);
+  // A claim held for the member's next attempt is not one this turn is at work on, even when this turn submitted it.
+  const claim = state.workQueue?.claims.find(claim => claim.status === 'active' && !claim.landing && claim.heldUntil === undefined && claim.taskId === task.taskId);
   const subscribed = memberQueue(state, state.agents?.find(agent => agent.agentId === task.agentId)?.key);
   // What the member handed to the landing queue and is not at work on: these complete, or come back, by themselves.
   const submitted = state.workQueue?.claims.filter(claim => claim.status === 'active' && claim.landing && claim.agentId === task.agentId).map(claim => itemById(state, claim.itemId).key) ?? [];
@@ -1056,7 +1101,9 @@ export function mutateWork(state: WorkflowView, task: TaskView, attemptId: strin
     const name = queueName(args.queue ?? subscribed);
     if (subscribed && name !== subscribed) throw new Error('A member that consumes a queue cannot claim from another queue');
     const claims = state.workQueue?.claims ?? [];
-    const held = claims.find(claim => claim.status === 'active' && !claim.landing && claim.agentId === task.agentId);
+    // A claim held for a later attempt — a restart, or commits the landing queue returned for the third time — is not
+    // this turn's: its member takes it over when its next attempt starts, not by claiming again in the same one.
+    const held = claims.find(claim => claim.status === 'active' && !claim.landing && claim.heldUntil === undefined && claim.agentId === task.agentId);
     if (held && (held.taskId !== task.taskId || held.attemptId !== attemptId)) throw new Error('Member has a claim in another attempt');
     if (held && (itemById(state, held.itemId).queue ?? 'default') !== name) throw new Error('Member already has a claim in another queue');
     let claim: Pick<WorkClaim, 'id' | 'generation'> | undefined = held;

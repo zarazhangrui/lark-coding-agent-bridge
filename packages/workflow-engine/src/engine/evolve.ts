@@ -493,6 +493,12 @@ export function evolve(state: WorkflowData, event: DomainEvent): void {
     }
     case 'claim_renewed': claim(state, event.claimId).leaseUntil = event.leaseUntil; return;
     case 'claim_held': claim(state, event.claimId).heldUntil = event.until; return;
+    case 'claim_returned': {
+      const returned = claim(state, event.claimId);
+      delete returned.landing;
+      returned.heldUntil = event.until;
+      return;
+    }
     case 'claim_submitted': claim(state, event.claimId).landing = event.landing; return;
     case 'claim_adopted': {
       const adopted = claim(state, event.claimId);
