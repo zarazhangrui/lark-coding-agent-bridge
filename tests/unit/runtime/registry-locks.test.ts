@@ -143,14 +143,18 @@ describe('registry and runtime lock integration', () => {
   });
 
   it('keeps registry locking realpath-safe and separate from PID probing', async () => {
-    const [registrySource, lockSource] = await Promise.all([
+    const [registrySource, lockSource, policySource] = await Promise.all([
       readFile(join(process.cwd(), 'src/runtime/registry.ts'), 'utf8'),
       readFile(join(process.cwd(), 'src/runtime/locks.ts'), 'utf8'),
+      readFile(join(process.cwd(), 'src/platform/file-lock.ts'), 'utf8'),
     ]);
 
-    expect(registrySource).toMatch(/lockfile\.lock\(registryFile,[\s\S]*realpath:\s*false/);
-    expect(registrySource).toMatch(/lockfile\.lockSync\(registryFile,[\s\S]*realpath:\s*false/);
-    expect(lockSource).toMatch(/lockfile\.check\(target,[\s\S]*realpath:\s*false/);
+    // Every lock is taken through the shared policy, which never resolves the locked path.
+    expect(registrySource).toMatch(/withFileLock\(registryFile,/);
+    expect(registrySource).toMatch(/withFileLockSync\(registryFile,/);
+    expect(lockSource).toMatch(/fileLockHeld\(target\)/);
+    expect(policySource).toMatch(/const HELD = \{ realpath: false,/);
+    expect(policySource).toMatch(/lockfile\.check\(target,[\s\S]*realpath:\s*false/);
   });
 
   it('fails closed instead of pruning when live lock metadata is unreadable', async () => {

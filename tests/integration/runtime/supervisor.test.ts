@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, rmdir, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ import {
 } from '../../../src/config/profile-store';
 import { Supervisor } from '../../../src/runtime/supervisor';
 import { resolveAppPaths } from '../../../src/config/app-paths';
-import { acquireAppRuntimeLock } from '../../../src/runtime/locks';
+import { acquireAppRuntimeLock, checkRuntimeLock } from '../../../src/runtime/locks';
 import { readRegistry } from '../../../src/runtime/registry';
 import { fakeChannelControls } from '../../helpers/channel-controls';
 
@@ -141,7 +141,7 @@ describe('Supervisor', () => {
   });
 
   it('releases a frontend profile lock when its app is already connected elsewhere', async () => {
-    const lock = await acquireAppRuntimeLock(resolveAppPaths({ rootDir: root, profile: 'external' }), 'cli_b', 'claude');
+    const lock = await acquireAppRuntimeLock(resolveAppPaths({ rootDir: root, profile: 'external' }), 'cli_b', 'claude', () => {});
     try {
       await expect(sup.startProfile('work')).rejects.toMatchObject({ kind: 'app' });
     } finally {
@@ -149,6 +149,30 @@ describe('Supervisor', () => {
     }
     await sup.startProfile('work');
     expect(sup.isOnline('work')).toBe(true);
+  });
+
+  it('keeps a profile whose lock renewal was only late, and takes one offline once another bridge holds its lock', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await sup.startProfile('claude');
+      await sup.startProfile('work');
+      const lockOf = (profile: string) => resolveAppPaths({ rootDir: root, profile }).profileLockFile;
+      // claude's lock was taken for abandoned and let go of again; work's is held by someone else now.
+      await rmdir(`${lockOf('claude')}.lock`);
+      await rmdir(`${lockOf('work')}.lock`);
+      await mkdir(`${lockOf('work')}.lock`);
+      const fresh = new Date(Date.now() + 5_000);
+      await utimes(`${lockOf('work')}.lock`, fresh, fresh);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await vi.waitFor(() => expect(disconnected).toContain('work'), { timeout: 10_000 });
+      expect(sup.isOnline('work')).toBe(false);
+      await vi.waitFor(async () => expect(await checkRuntimeLock(lockOf('claude'))).toMatchObject({ locked: true, meta: { pid: process.pid } }), { timeout: 10_000 });
+      expect(sup.isOnline('claude')).toBe(true);
+      expect(disconnected).not.toContain('claude');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('switches the bot default for DMs and topics without disconnecting or replacing active adapters', async () => {

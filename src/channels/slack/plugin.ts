@@ -68,7 +68,12 @@ export function createSlackPlugin(options: SlackChannelOptions): ChannelPlugin<S
 
 async function startSlackChannel(options: SlackChannelOptions): Promise<SlackConnection> {
   assertConversationCommandsSupported('slack');
-  const lock = await acquireHostLock(join(options.stateDir, 'slack-host.lock'));
+  // Another process that has taken the state directory writes it from then on.
+  let connection: SlackConnection | undefined;
+  const lock = await acquireHostLock(join(options.stateDir, 'slack-host.lock'), () => {
+    log.warn('slack', 'state-lock-lost', { stateDir: options.stateDir });
+    void connection?.close().catch(() => {});
+  });
   if (!lock) throw new Error('Slack state directory is already in use or cannot be locked');
 
   const api = options.api ?? createSlackApi(requireValue(options.botToken, 'Slack bot token'));
@@ -214,7 +219,7 @@ async function startSlackChannel(options: SlackChannelOptions): Promise<SlackCon
     transport.onError(error => log.fail('slack', error, { step: 'socket' }));
     await transport.start();
 
-    return {
+    return connection = {
       teamId: identity.teamId,
       botUserId: identity.userId,
       async close() {

@@ -1,15 +1,11 @@
 import { chmod, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import * as lockfile from 'proper-lockfile';
 import type { AppPaths } from '../config/app-paths';
 import type { AgentKind } from '../config/profile-schema';
 import { isAgentKind } from '../agent/backend-spec';
+import { fileLockHeld, holdFileLock } from '../platform/file-lock';
 
 export type RuntimeLockKind = 'profile' | 'app';
-
-/** Holders refresh every UPDATE_MS; anyone judging staleness must use the holder's STALE_MS. */
-const RUNTIME_LOCK_STALE_MS = 30_000;
-const RUNTIME_LOCK_UPDATE_MS = 10_000;
 
 export interface AcquiredRuntimeLock {
   kind: RuntimeLockKind;
@@ -48,23 +44,8 @@ export async function withProfileAndAppLocks<T>(
 ): Promise<T> {
   const acquired: AcquiredRuntimeLock[] = [];
   try {
-    acquired.push(
-      await acquireRuntimeLock({
-        kind: 'profile',
-        target: paths.profileLockFile,
-        profile: paths.profile,
-        agentKind,
-      }),
-    );
-    acquired.push(
-      await acquireRuntimeLock({
-        kind: 'app',
-        target: paths.appLockFile(appId),
-        profile: paths.profile,
-        agentKind,
-        appId,
-      }),
-    );
+    acquired.push(await acquireProfileRuntimeLock(paths, agentKind, () => {}));
+    acquired.push(await acquireAppRuntimeLock(paths, appId, agentKind, () => {}));
     return await fn([...acquired]);
   } finally {
     for (const lock of acquired.reverse()) {
@@ -73,10 +54,15 @@ export async function withProfileAndAppLocks<T>(
   }
 }
 
+/**
+ * `onLost` is called when another process has taken the lock, which a holder that only missed a renewal takes back
+ * by itself: two bridges would now serve the same app, so the caller stops serving it.
+ */
 export async function acquireAppRuntimeLock(
   paths: Pick<AppPaths, 'profile' | 'appLockFile'>,
   appId: string,
   agentKind: AgentKind,
+  onLost: () => void,
 ): Promise<AcquiredRuntimeLock> {
   return acquireRuntimeLock({
     kind: 'app',
@@ -84,19 +70,21 @@ export async function acquireAppRuntimeLock(
     profile: paths.profile,
     agentKind,
     appId,
-  });
+  }, onLost);
 }
 
+/** As acquireAppRuntimeLock, for the profile. */
 export async function acquireProfileRuntimeLock(
   paths: Pick<AppPaths, 'profile' | 'profileLockFile'>,
   agentKind: AgentKind,
+  onLost: () => void,
 ): Promise<AcquiredRuntimeLock> {
   return acquireRuntimeLock({
     kind: 'profile',
     target: paths.profileLockFile,
     profile: paths.profile,
     agentKind,
-  });
+  }, onLost);
 }
 
 export function runtimeLockMetaFile(target: string): string {
@@ -120,9 +108,7 @@ export async function checkRuntimeLock(target: string): Promise<{
   error?: string;
 }> {
   try {
-    // check() defaults to a 10s stale window, equal to the refresh interval, so a
-    // live holder would look stale just before each refresh.
-    const locked = await lockfile.check(target, { realpath: false, stale: RUNTIME_LOCK_STALE_MS });
+    const locked = await fileLockHeld(target);
     if (!locked) return { locked: false };
     const meta = await readRuntimeLockMeta(target);
     if (!meta) {
@@ -141,21 +127,11 @@ export async function checkRuntimeLock(target: string): Promise<{
 
 async function acquireRuntimeLock(
   meta: Omit<RuntimeLockMeta, 'pid' | 'startedAt'>,
+  onLost: () => void,
 ): Promise<AcquiredRuntimeLock> {
   await mkdir(dirname(meta.target), { recursive: true });
   await writeFile(meta.target, '', { flag: 'a', mode: 0o600 });
   await chmod(meta.target, 0o600);
-
-  let release: () => Promise<void>;
-  try {
-    release = await lockfile.lock(meta.target, {
-      realpath: false,
-      stale: RUNTIME_LOCK_STALE_MS,
-      update: RUNTIME_LOCK_UPDATE_MS,
-    });
-  } catch (err) {
-    throw new RuntimeLockConflictError(meta.kind, meta.target, await readRuntimeLockMeta(meta.target), err);
-  }
 
   const fullMeta: RuntimeLockMeta = {
     ...meta,
@@ -163,16 +139,31 @@ async function acquireRuntimeLock(
     startedAt: new Date().toISOString(),
   };
   const metaFile = runtimeLockMetaFile(meta.target);
-  await writeFile(metaFile, `${JSON.stringify(fullMeta, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  await chmod(metaFile, 0o600);
+  const writeMeta = async (): Promise<void> => {
+    await writeFile(metaFile, `${JSON.stringify(fullMeta, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    await chmod(metaFile, 0o600);
+  };
+
+  let release: () => Promise<void>;
+  try {
+    // Whoever held the lock while this holder had missed a renewal left its own sidecar, or removed this one.
+    release = await holdFileLock(meta.target, { lost: onLost, retaken: writeMeta });
+  } catch (err) {
+    throw new RuntimeLockConflictError(meta.kind, meta.target, await readRuntimeLockMeta(meta.target), err);
+  }
+  await writeMeta();
 
   return {
     kind: meta.kind,
     target: meta.target,
     async release() {
-      await unlink(metaFile).catch(() => {});
+      // After the lock was lost the sidecar is its next holder's.
+      const current = await readRuntimeLockMeta(meta.target);
+      if (current?.pid === fullMeta.pid && current.startedAt === fullMeta.startedAt) {
+        await unlink(metaFile).catch(() => {});
+      }
       await release();
     },
   };

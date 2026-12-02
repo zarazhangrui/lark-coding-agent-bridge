@@ -18,6 +18,7 @@ import { createWebRunOutput } from './output';
 import { filterWebState } from './config';
 import html from './generated/index.html';
 import { acquireHostLock } from '../../runtime/host-lock';
+import { log } from '../../core/logger';
 import { AGENT_OPTIONS, isAgentKind } from '../../agent/backends';
 import { DashboardApi } from '@kuribohg/agent-workflows';
 import { getBuildInfo } from '../../build-info';
@@ -49,7 +50,12 @@ export function createWebPlugin(options: WebChannelOptions): ChannelPlugin<WebCo
 
 async function startWebChannel(options: WebChannelOptions): Promise<WebConnection> {
   assertConversationCommandsSupported('web');
-  const lock = await acquireHostLock(join(options.stateDir, 'web-host.lock'));
+  // Another process that has taken the state directory writes it from then on.
+  let connection: WebConnection | undefined;
+  const lock = await acquireHostLock(join(options.stateDir, 'web-host.lock'), () => {
+    log.warn('web', 'state-lock-lost', { stateDir: options.stateDir });
+    void connection?.close().catch(() => {});
+  });
   if (!lock) throw new Error('Web state directory is already in use or cannot be locked');
   let runtime: WebChatRuntime;
   const shown = { ...WEB_DISPLAY_DEFAULTS, ...options.display };
@@ -93,9 +99,10 @@ async function startWebChannel(options: WebChannelOptions): Promise<WebConnectio
     try { await recordAddress(stateFile, { url: origin, port, token, pid: process.pid, startedAt: new Date().toISOString() }); }
     catch (error) { await release(); throw error; }
   }
-  return {
+  return connection = {
     port, url: `${origin}/#token=${token}`,
     async close() {
+      if (closing) return;
       closing = true;
       if (stateFile) await forgetAddress(stateFile);
       const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

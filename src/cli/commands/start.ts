@@ -270,7 +270,11 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
 
   // One supervisor per machine. If one is already running, print its console
   // URL and exit instead of launching a duplicate.
-  const hostLock = await acquireHostLock(appPaths.hostLockFile);
+  const hostLock = await acquireHostLock(appPaths.hostLockFile, () => {
+    // Another supervisor holds the host lock now, and this machine has one control plane.
+    log.warn('supervisor', 'host-lock-lost', { lock: appPaths.hostLockFile });
+    process.emit('SIGTERM', 'SIGTERM');
+  });
   if (!hostLock) {
     const sidecar = await readUiSidecar(appPaths.hostUiFile);
     console.log(

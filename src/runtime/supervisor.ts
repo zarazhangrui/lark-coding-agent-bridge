@@ -159,9 +159,9 @@ class ManagedProfile {
     // a retry in the same process would fail to re-lock.
     this.locks = [];
     try {
-      this.locks.push(await acquireProfileRuntimeLock(this.appPaths, this.execution.defaultAgentKind));
+      this.locks.push(await acquireProfileRuntimeLock(this.appPaths, this.execution.defaultAgentKind, this.lockLost));
       this.locks.push(
-        await acquireAppRuntimeLock(this.appPaths, this.appId, this.execution.defaultAgentKind),
+        await acquireAppRuntimeLock(this.appPaths, this.appId, this.execution.defaultAgentKind, this.lockLost),
       );
       this.entry = await register({
         appId: this.appId,
@@ -201,6 +201,15 @@ class ManagedProfile {
       throw err;
     }
   }
+
+  /**
+   * Another bridge has taken this profile's or its app's runtime lock, so two would answer the same messages: this
+   * one takes the profile offline. A lock whose renewal was only late is taken back and never gets here.
+   */
+  private readonly lockLost = (): void => {
+    log.warn('supervisor', 'runtime-lock-lost', { profile: this.profile, appId: this.appId });
+    this.onExitCommand(this.profile);
+  };
 
   async stop(): Promise<void> {
     clearInterval(this.activityTimer);
@@ -350,6 +359,7 @@ class ManagedProfile {
           nextRuntime.appPaths,
           next.accounts.app.id,
           nextExecution.defaultAgentKind,
+          this.lockLost,
         );
       }
       const nextControls = this.makeControls(

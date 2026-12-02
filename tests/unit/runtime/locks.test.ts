@@ -1,9 +1,15 @@
-import { mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveAppPaths } from '../../../src/config/app-paths';
-import { withProfileAndAppLocks } from '../../../src/runtime/locks';
+import { log } from '../../../src/core/logger';
+import {
+  acquireProfileRuntimeLock,
+  checkRuntimeLock,
+  runtimeLockMetaFile,
+  withProfileAndAppLocks,
+} from '../../../src/runtime/locks';
 
 const roots: string[] = [];
 
@@ -16,6 +22,8 @@ async function makeRoot(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -61,9 +69,53 @@ describe('runtime locks', () => {
 
   it('keeps lock implementation realpath-safe and out of slow business code', async () => {
     const source = await readFile(join(process.cwd(), 'src/runtime/locks.ts'), 'utf8');
+    const policy = await readFile(join(process.cwd(), 'src/platform/file-lock.ts'), 'utf8');
 
-    expect(source).toMatch(/realpath:\s*false/);
+    expect(source).toMatch(/holdFileLock\(/);
+    expect(policy).toMatch(/realpath:\s*false/);
     expect(source).not.toMatch(/RunPolicy|AgentAdapter|startChannel|createLarkChannel/);
+  });
+
+  describe('when a renewal was missed', () => {
+    const RENEWAL_MS = 10_000;
+
+    async function held(): Promise<{ target: string; lockDir: string; onLost: ReturnType<typeof vi.fn>; release(): Promise<void> }> {
+      vi.spyOn(log, 'warn').mockImplementation(() => {});
+      vi.spyOn(log, 'info').mockImplementation(() => {});
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const paths = resolveAppPaths({ rootDir: await makeRoot(), profile: 'claude' });
+      const onLost = vi.fn();
+      const lock = await acquireProfileRuntimeLock(paths, 'claude', onLost);
+      return { target: lock.target, lockDir: `${lock.target}.lock`, onLost, release: () => lock.release() };
+    }
+
+    it('takes the lock back and names itself as its holder again', async () => {
+      const { target, lockDir, onLost, release } = await held();
+      // Someone took the lock for abandoned, and has released it and removed its sidecar since.
+      await rmdir(lockDir);
+      await rm(runtimeLockMetaFile(target));
+      await vi.advanceTimersByTimeAsync(RENEWAL_MS);
+
+      await vi.waitFor(async () => expect(await checkRuntimeLock(target)).toMatchObject({ locked: true, meta: { pid: process.pid, profile: 'claude' } }), { timeout: 10_000 });
+      expect(onLost).not.toHaveBeenCalled();
+      await release();
+      expect(await checkRuntimeLock(target)).toEqual({ locked: false });
+    });
+
+    it('reports a lock that another process holds as lost, and leaves that holder its lock and sidecar', async () => {
+      const { target, lockDir, onLost, release } = await held();
+      const other = { kind: 'profile', target, profile: 'claude', agentKind: 'claude', pid: 999_999_993, startedAt: new Date().toISOString() };
+      await rmdir(lockDir);
+      await mkdir(lockDir);
+      const fresh = new Date(Date.now() + 5_000);
+      await utimes(lockDir, fresh, fresh);
+      await writeFile(runtimeLockMetaFile(target), JSON.stringify(other));
+      await vi.advanceTimersByTimeAsync(RENEWAL_MS);
+
+      await vi.waitFor(() => expect(onLost).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      await release();
+      expect(await checkRuntimeLock(target)).toMatchObject({ locked: true, meta: { pid: other.pid } });
+    });
   });
 
   it('surfaces holder metadata when profile or app locks conflict', async () => {

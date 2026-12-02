@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { mkdir, rm, symlink, rename, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import * as lockfile from 'proper-lockfile';
 import { writeFileAtomic } from '../platform/atomic-write';
+import { withFileLock } from '../platform/file-lock';
 import { processIdentity, startBridge, stopBridge, waitForBridge, type LaunchCommand, type RunningBridge } from './process';
 import { pruneReleases, type Release } from './release';
 import { readState, writeState, type Instance } from './state';
@@ -61,46 +61,54 @@ export async function runHandover(planPath: string): Promise<HandoverStatus> {
   };
   const lockTarget = join(plan.root, 'deploy.lock');
   await writeFile(lockTarget, '', { flag: 'a', mode: 0o600 });
-  let release: (() => Promise<void>) | undefined;
+  let began = false;
   try {
-    release = await lockfile.lock(lockTarget, { realpath: false, stale: 30_000, update: 10_000 });
-  } catch {
+    return await withFileLock(lockTarget, async () => {
+      began = true;
+      try {
+        return await replaceBridges(plan, report);
+      } finally {
+        await rm(planPath, { force: true });
+      }
+    });
+  } catch (err) {
+    // What went wrong once the handover had begun is its own failure, not a deployment that was in the way.
+    if (began) throw err;
     await rm(planPath, { force: true });
     return report('failed', '另一个部署正在进行，本次未做任何改动');
   }
-  try {
-    for (const bridge of plan.stop) {
-      await report('stopping', `停止旧进程 ${bridge.pid}（${bridge.profiles.join(', ')}）`);
-      if (!await stopBridge(bridge, plan.stopTimeoutMs)) {
-        return report('failed', `旧进程 ${bridge.pid} 在 ${Math.round(plan.stopTimeoutMs / 1000)} 秒内没有退出，未启动新版本`);
-      }
-    }
-    const { target } = plan;
-    const log = logPath(plan.root, 'bridge');
-    await report('starting', `启动 ${target.release.label}（${target.profiles.join(', ')}）`, { log });
-    let started: { pid: number; identity: string } | undefined;
-    let failure: string;
-    try {
-      started = await startBridge(target.launch, log);
-      const outcome = await waitForBridge(started, log, target.profiles, { timeoutMs: plan.readyTimeoutMs, stableMs: plan.stableMs });
-      if (outcome === 'ready') {
-        await recordSuccess(plan, started, log);
-        return report('complete', `${target.release.label} 已上线：pid ${started.pid}，${target.profiles.join(' + ')}`, { pid: started.pid, log });
-      }
-      failure = outcome === 'exited' ? '新版本启动后退出了' : `新版本没有在 ${Math.round(plan.readyTimeoutMs / 1000)} 秒内全部上线`;
-    } catch (err) {
-      failure = `新版本无法启动：${err instanceof Error ? err.message : String(err)}`;
-    }
-    if (started) await forceStop(started);
-    return rollback(plan, `${failure}（日志 ${log}）`, report);
-  } finally {
-    await rm(planPath, { force: true });
-    await release().catch(() => {});
-  }
 }
 
-async function rollback(plan: HandoverPlan, reason: string,
-  report: (phase: HandoverPhase, message: string, extra?: Partial<HandoverStatus>) => Promise<HandoverStatus>): Promise<HandoverStatus> {
+type Report = (phase: HandoverPhase, message: string, extra?: Partial<HandoverStatus>) => Promise<HandoverStatus>;
+
+async function replaceBridges(plan: HandoverPlan, report: Report): Promise<HandoverStatus> {
+  for (const bridge of plan.stop) {
+    await report('stopping', `停止旧进程 ${bridge.pid}（${bridge.profiles.join(', ')}）`);
+    if (!await stopBridge(bridge, plan.stopTimeoutMs)) {
+      return report('failed', `旧进程 ${bridge.pid} 在 ${Math.round(plan.stopTimeoutMs / 1000)} 秒内没有退出，未启动新版本`);
+    }
+  }
+  const { target } = plan;
+  const log = logPath(plan.root, 'bridge');
+  await report('starting', `启动 ${target.release.label}（${target.profiles.join(', ')}）`, { log });
+  let started: { pid: number; identity: string } | undefined;
+  let failure: string;
+  try {
+    started = await startBridge(target.launch, log);
+    const outcome = await waitForBridge(started, log, target.profiles, { timeoutMs: plan.readyTimeoutMs, stableMs: plan.stableMs });
+    if (outcome === 'ready') {
+      await recordSuccess(plan, started, log);
+      return report('complete', `${target.release.label} 已上线：pid ${started.pid}，${target.profiles.join(' + ')}`, { pid: started.pid, log });
+    }
+    failure = outcome === 'exited' ? '新版本启动后退出了' : `新版本没有在 ${Math.round(plan.readyTimeoutMs / 1000)} 秒内全部上线`;
+  } catch (err) {
+    failure = `新版本无法启动：${err instanceof Error ? err.message : String(err)}`;
+  }
+  if (started) await forceStop(started);
+  return rollback(plan, `${failure}（日志 ${log}）`, report);
+}
+
+async function rollback(plan: HandoverPlan, reason: string, report: Report): Promise<HandoverStatus> {
   const restorable = plan.stop.filter(bridge => bridge.launch);
   if (!restorable.length) return report('failed', `${reason}；之前没有可恢复的进程`);
   const restored: number[] = [];

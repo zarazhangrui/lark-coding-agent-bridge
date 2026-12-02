@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import * as lockfile from 'proper-lockfile';
+import { holdFileLock } from '../platform/file-lock';
 
 /**
  * A single machine-wide lock for the supervisor process, so a second
@@ -15,19 +15,15 @@ export interface HostLock {
 /**
  * Acquire the host lock. Returns a handle to hold for the process lifetime, or
  * `null` if another supervisor already holds it (→ caller should print the
- * running console URL and exit).
+ * running console URL and exit). `onLost` is called when another process has
+ * taken the lock since: the caller stops what the lock let it run.
  */
-export async function acquireHostLock(target: string): Promise<HostLock | null> {
+export async function acquireHostLock(target: string, onLost: () => void): Promise<HostLock | null> {
   await mkdir(dirname(target), { recursive: true });
   await writeFile(target, '', { flag: 'a', mode: 0o600 }).catch(() => {});
   try {
-    const release = await lockfile.lock(target, {
-      realpath: false,
-      stale: 30_000,
-      update: 10_000,
-      retries: 0,
-    });
-    return { release: () => release() };
+    const release = await holdFileLock(target, { lost: onLost });
+    return { release };
   } catch {
     return null; // already held by a running supervisor
   }

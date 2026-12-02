@@ -219,7 +219,7 @@ export async function runProfileRemove(
       const holder = profileLock.meta ? ` pid=${profileLock.meta.pid}` : '';
       throw new Error(`profile is locked/running: ${name}${holder}`);
     }
-    const lock = await acquireProfileRuntimeLock(profilePaths, profile.agentKind);
+    const lock = await acquireProfileRuntimeLock(profilePaths, profile.agentKind, () => {});
     try {
       const result = await removeProfile(root, name, rootDir, {
         purge: opts.purge,
