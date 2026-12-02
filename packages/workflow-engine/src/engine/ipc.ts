@@ -55,6 +55,7 @@ export class WorkflowIpc {
     this.server = createServer(async (request, response) => {
       response.setHeader('Content-Type', 'application/json');
       let keepalive: NodeJS.Timeout | undefined;
+      let method: string | undefined;
       try {
         if (request.method !== 'POST' || request.url !== '/workflow') throw new Error('Invalid workflow endpoint');
         const tokenHash = workflowTokenHash(request.headers.authorization?.replace(/^Bearer /, '') ?? '');
@@ -75,6 +76,7 @@ export class WorkflowIpc {
         if (this.bindings.get(tokenHash) !== binding) throw new Error('Workflow binding revoked');
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { method?: unknown; args?: unknown };
         if (typeof body.method !== 'string' || !body.args || typeof body.args !== 'object' || Array.isArray(body.args)) throw new Error('Expected method and args object');
+        method = body.method;
         const pending = call(binding.caller, body.method, body.args as Record<string, unknown>);
         let result: unknown;
         if (Object.hasOwn(LONG_CALLS, body.method)) {
@@ -90,7 +92,10 @@ export class WorkflowIpc {
         // What a closing service refuses or cuts short is asked again of the next one.
         const retry = this.closing || error instanceof Restarting;
         if (response.statusCode === 200 && !response.headersSent) response.statusCode = retry ? 503 : 400;
-        response.end(JSON.stringify({ ok: false, ...(retry ? { retry: true } : {}), error: error instanceof Error ? error.message : String(error) }));
+        // A message that is empty is no answer at all: the caller could not tell this from a killed process.
+        const message = error instanceof Error ? error.message : String(error);
+        response.end(JSON.stringify({ ok: false, ...(retry ? { retry: true } : {}),
+          error: message.trim() ? message : `Workflow request failed without an error message (route POST /workflow${method ? `, method ${method}` : ''})` }));
       } finally {
         clearInterval(keepalive);
       }
@@ -185,7 +190,9 @@ export async function callWorkflow(method: string, args: unknown, env = process.
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args }) });
       const body = await response.json() as { ok: boolean; result?: unknown; error?: string; retry?: boolean };
       if (body.ok) return body.result;
-      failure = new Error(body.error ?? 'Workflow request failed');
+      // An empty message is no answer at all: name the method and the route so the caller can tell it apart from a killed call.
+      const message = typeof body.error === 'string' ? body.error : '';
+      failure = new Error(message.trim() ? message : `Workflow request failed without an error message (method ${method}, route POST /workflow, HTTP ${response.status})`);
       if (!body.retry) throw failure;
     } catch (error) {
       // The controller answered, or the call ran out of time: neither is helped by asking again.

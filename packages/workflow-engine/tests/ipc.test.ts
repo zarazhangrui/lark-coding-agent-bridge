@@ -1,4 +1,6 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -61,6 +63,25 @@ describe('workflow IPC', () => {
     const again = Date.now();
     await expect(callWorkflow('status', {}, lost.env)).rejects.toThrow();
     expect(Date.now() - again).toBeLessThan(2000);
+  });
+
+  // An empty message would print nothing at all, which a caller cannot tell apart from a killed process.
+  it('names a failure that came with no error message, on either end of the call', async () => {
+    // The controller itself answers with the fallback when what it caught carried no message.
+    const silent = new WorkflowIpc(async () => { throw new Error(''); }); await silent.listen(); cleanup.push(() => silent.close());
+    const binding = silent.bind({ kind: 'main', scopeId: 'topic' }, Date.now() + 60_000);
+    await expect(callWorkflow('status', {}, binding.env)).rejects.toThrow('without an error message (route POST /workflow, method status');
+
+    // A controller of an earlier release can still answer {"ok":false,"error":""}; the client must say so too.
+    const answered = createServer((_request, response) => {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ ok: false, error: '' }));
+    });
+    await new Promise<void>(resolve => answered.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => answered.close(() => resolve())));
+    const port = (answered.address() as AddressInfo).port;
+    const env = { AGENT_WORKFLOW_ENDPOINT: `http://127.0.0.1:${port}/workflow`, AGENT_WORKFLOW_TOKEN: 't' } as NodeJS.ProcessEnv;
+    await expect(callWorkflow('submit_work', {}, env)).rejects.toThrow('without an error message (method submit_work, route POST /workflow');
   });
 
   // staff_swarm makes worktrees before it answers, so it waits like a landing does rather than giving up after seconds.
