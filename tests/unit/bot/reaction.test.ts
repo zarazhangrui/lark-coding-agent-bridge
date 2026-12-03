@@ -13,10 +13,10 @@ describe('reaction helpers', () => {
     expect(addReaction).toHaveBeenCalledWith('om_1', 'Typing');
   });
 
-  it('marks a steered message with the JIAYI (+1) reaction', async () => {
+  it('marks a steered message with the Get reaction', async () => {
     const addReaction = vi.fn(async () => 'reaction-2');
     await expect(addSteerReaction(fakeChannel(addReaction), 'om_2')).resolves.toBe('reaction-2');
-    expect(addReaction).toHaveBeenCalledWith('om_2', 'JIAYI');
+    expect(addReaction).toHaveBeenCalledWith('om_2', 'Get');
   });
 
   it('swallows reaction failures', async () => {

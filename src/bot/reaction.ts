@@ -22,7 +22,7 @@ export async function addWorkingReaction(
 /**
  * Mark a message that was merged into an already-running turn via native
  * steering, so the user can see at a glance that it didn't start a new turn.
- * Uses the "加一" (JIAYI) emoji as a lightweight "+1 / appended" cue.
+ * Uses the "Get" emoji (绿色 GET 标签) as a "received / picked up" cue.
  *
  * Best effort, like addWorkingReaction: failures are logged, never thrown.
  */
@@ -30,7 +30,7 @@ export async function addSteerReaction(
   channel: LarkChannel,
   messageId: string,
 ): Promise<string | undefined> {
-  return addReaction(channel, messageId, 'JIAYI');
+  return addReaction(channel, messageId, 'Get');
 }
 
 async function addReaction(

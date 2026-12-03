@@ -854,7 +854,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         return run.steer(steerPrompt, images.length > 0 ? { images } : undefined);
       });
       if (accepted) {
-        // A "+1" reaction tells the user this message was merged into the
+        // A "Get" reaction tells the user this message was merged into the
         // running turn instead of starting a new one. Fire-and-forget: the
         // steer already succeeded, a lost decoration must not matter.
         void addSteerReaction(channel, emsg.messageId);
