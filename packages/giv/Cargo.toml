@@ -1,0 +1,27 @@
+[package]
+name = "giv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "MIT"
+description = "Scalable snapshot-first VCS and FUSE workspace daemon for multi-agent workflows, 100% GitLab-compatible"
+publish = false
+
+[[bin]]
+name = "giv"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+fuser = "0.18"
+gix = { version = "0.90", default-features = false, features = ["max-performance", "parallel", "sha1"] }
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"
