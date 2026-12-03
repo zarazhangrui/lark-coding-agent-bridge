@@ -105,7 +105,7 @@ for i in $(seq 1 "$WORKERS"); do
 done
 for i in $(seq 1 "$WORKERS"); do
   WNAME="$(printf 'w%02d' "$i")"
-  CID="$("$GIV" ctl --control "$TMP/givd.sock" ws_commit name="$WNAME" message="bench commit $WNAME" | python3 -c 'import sys,json; print(json.load(sys.stdin)["change_id"])')"
+  CID="$("$GIV" ctl --control "$TMP/givd.sock" ws_commit name="$WNAME" message="bench commit $WNAME" | sed -n 's/.*"change_id": "\([^"]*\)".*/\1/p' | head -n1)"
   CHGS+=("$CID")
 done
 t1=$(now_ms)
@@ -116,7 +116,7 @@ t0=$(now_ms)
 LAST_SNAP=""
 for k in $(seq 1 50); do
   printf 'snap %d\n' "$k" > "$WS0/bench_snap.txt"
-  LAST_SNAP="$("$GIV" ctl --control "$TMP/givd.sock" ws_snap name=w00 label="s$k" compute_tree=false | python3 -c 'import sys,json; print(json.load(sys.stdin)["snapshot"]["id"])')"
+  LAST_SNAP="$("$GIV" ctl --control "$TMP/givd.sock" ws_snap name=w00 label="s$k" compute_tree=false | sed -n 's/.*"id": "\([^"]*\)".*/\1/p' | head -n1)"
 done
 t1=$(now_ms)
 echo "[10] 50 delta snapshots (O(changed))     : $((t1 - t0)) ms ($(( (t1 - t0) / 50 )) ms/snap)"
@@ -131,7 +131,7 @@ echo "[11] snap_mount read-only                : $((t1 - t0)) ms"
 t0=$(now_ms)
 LAND_OUT="$("$GIV" land --control "$TMP/givd.sock" "${CHGS[@]}")"
 t1=$(now_ms)
-LANDED_N="$(python3 -c 'import sys,json; print(len(json.load(sys.stdin)["landed"]))' <<<"$LAND_OUT")"
+LANDED_N="$(python3 -S -c 'import sys,json; print(len(json.load(sys.stdin)["landed"]))' <<<"$LAND_OUT")"
 echo "[12] in-process batch land ($LANDED_N/$WORKERS)   : $((t1 - t0)) ms"
 
 # 9. Sync all $WORKERS workspaces to new main concurrently
@@ -153,8 +153,8 @@ printf '%s/objects\n' "$("$REAL_GIT" -C "$SRC_REPO" rev-parse --path-format=abso
 t0=$(now_ms)
 EXP_OUT="$("$GIV" ctl --control "$TMP/givd.sock" export_git git_path="$TMP/export-test.git" src_ref=refs/heads/main dst_ref=refs/heads/main)"
 t1=$(now_ms)
-PACK_BYTES="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["export"]["pack_bytes"])' <<<"$EXP_OUT")"
-EXP_OBJS="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["export"]["exported_objects"])' <<<"$EXP_OUT")"
+PACK_BYTES="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["export"]["pack_bytes"])' <<<"$EXP_OUT")"
+EXP_OBJS="$(python3 -S -c 'import sys,json; print(json.load(sys.stdin)["export"]["exported_objects"])' <<<"$EXP_OUT")"
 echo "[14] GitLab packfile export ($EXP_OBJS objs, ${PACK_BYTES} B) : $((t1 - t0)) ms"
 
 "$REAL_GIT" --git-dir="$TMP/export-test.git" rev-list --count "${SRC_HEAD}..refs/heads/main" | xargs -I{} echo "     verified commits in bare Git repo   : {}"

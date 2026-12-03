@@ -167,7 +167,7 @@ for badcmd in "config core.bare true" "checkout main" "commit -m x" "push origin
 done
 ok "mutating git commands blocked cleanly (exit 2)"
 
-# Nested `git init` inside build/scratch_repo AND external temp repo MUST pass through to real git!
+# Nested `git init` (both `git init <subdir>` and `git -C <subdir> init`) MUST pass through to real git!
 git init -q -b main "$WS1/build/scratch_repo"
 git -C "$WS1/build/scratch_repo" config user.name "Test"
 git -C "$WS1/build/scratch_repo" config user.email "t@t"
@@ -175,7 +175,10 @@ echo hi > "$WS1/build/scratch_repo/f.txt"
 git -C "$WS1/build/scratch_repo" add f.txt
 git -C "$WS1/build/scratch_repo" commit -q -m "nested test repo"
 assert_eq "$(git -C "$WS1/build/scratch_repo" rev-list --count HEAD)" "1" "nested git init passthrough"
-ok "nested git init test repo passes through to real git transparently"
+mkdir -p "$WS1/build/scratch_repo2"
+git -C "$WS1/build/scratch_repo2" init -q -b main
+[[ -d "$WS1/build/scratch_repo2/.git" ]] || fail "git -C <subdir> init must pass through"
+ok "nested git init test repos pass through to real git transparently"
 
 echo "=== 7. Parallel multi-agent 3-way merge, stable ChangeId, conflict isolation & ws_sync ==="
 "$GIV" ctl --control "$TMP/givd.sock" ws_create name=w2 base=main >/dev/null

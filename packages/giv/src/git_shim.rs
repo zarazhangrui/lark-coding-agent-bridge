@@ -156,18 +156,17 @@ pub fn run_git_shim(args: &[String]) -> ! {
     let sub = args.get(idx).map(String::as_str).unwrap_or("");
     let rest = if idx < args.len() { &args[idx + 1..] } else { &[] };
 
-    // Special case: `git init <subdir>` inside a temp/build subdir passes through; `git init` at root is blocked.
+    // Special case: `git init` inside any subdir (e.g. test fixtures in build/ or .scratch/)
+    // passes through to real git; only `git init` directly on the giv workspace root is blocked.
     if sub == "init" {
-        let target_arg = rest.iter().find(|a| !a.starts_with('-'));
-        if let Some(t) = target_arg {
-            let target_path = if Path::new(t).is_absolute() {
-                PathBuf::from(t)
-            } else {
-                eff_cwd.join(t)
-            };
-            if target_path != ws_root {
-                passthrough_real_git(args);
-            }
+        let target_path = match rest.iter().find(|a| !a.starts_with('-')) {
+            Some(t) if Path::new(t).is_absolute() => PathBuf::from(t),
+            Some(t) => eff_cwd.join(t),
+            None => eff_cwd.clone(),
+        };
+        let canon = fs::canonicalize(&target_path).unwrap_or(target_path);
+        if canon != ws_root {
+            passthrough_real_git(args);
         }
         block_write("init", "a giv workspace is already managed by givd; do not create a .git repo at workspace root");
     }
