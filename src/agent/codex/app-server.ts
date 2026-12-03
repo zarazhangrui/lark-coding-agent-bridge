@@ -3,7 +3,7 @@ import type { Readable, Writable } from 'node:stream';
 import type { SandboxMode } from '../../config/profile-schema';
 import { log } from '../../core/logger';
 import { spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
-import type { AgentEvent, AgentRun } from '../types';
+import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
 
 export interface CodexAppServerOptions {
   binary: string;
@@ -88,7 +88,7 @@ export class CodexAppServerRun implements AgentRun {
    * run has no active steerable turn (already finishing, interrupted, or the
    * server rejected it), so the caller can queue the message instead.
    */
-  async steer(prompt: string): Promise<boolean> {
+  async steer(prompt: string, options?: AgentSteerOptions): Promise<boolean> {
     if (this.completed || this.stopRequested || !this.threadId) {
       return false;
     }
@@ -100,11 +100,15 @@ export class CodexAppServerRun implements AgentRun {
     }
     if (!this.activeTurnId) return false;
     const turnId = this.activeTurnId;
+    const input: unknown[] = [
+      { type: 'text', text: prompt, text_elements: [] },
+      ...(options?.images ?? []).map((path) => ({ type: 'localImage', path })),
+    ];
     try {
       await this.request('turn/steer', {
         threadId: this.threadId,
         expectedTurnId: turnId,
-        input: [{ type: 'text', text: prompt, text_elements: [] }],
+        input,
       });
       log.info('codex', 'steered', { runId: this.runId, threadId: this.threadId, turnId });
       return true;

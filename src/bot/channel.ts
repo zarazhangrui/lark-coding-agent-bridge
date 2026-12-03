@@ -343,6 +343,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           workspaces,
           activeRuns,
           pending,
+          media,
           msg,
           controls,
           chatModeCache,
@@ -619,6 +620,7 @@ interface IntakeDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  media: MediaCache;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -642,6 +644,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     workspaces,
     activeRuns,
     pending,
+    media,
     msg,
     controls,
     chatModeCache,
@@ -783,24 +786,53 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  // Native steering: while a run is in flight, inject text-only messages into
-  // the active turn instead of waiting for the queue to drain. Adapters that
-  // can't steer (or reject this particular message) fall through to the
-  // pending queue below, preserving the old "next batch" behavior.
+  // Native steering: while a run is in flight, inject the message into the
+  // active turn instead of waiting for the queue to drain. Attachments are
+  // resolved first so they travel as local paths in the prompt (both agents
+  // read them with their own tools); Codex also gets images as native
+  // localImage inputs. Adapters that can't steer (or reject this particular
+  // message) fall through to the pending queue below, preserving the old
+  // "next batch" behavior.
   const activeRun = activeRuns.get(scope);
-  if (
-    activeRun &&
-    !activeRun.interrupted &&
-    activeRun.run.steer &&
-    emsg.resources.length === 0
-  ) {
-    const steerPrompt = buildPrompt([emsg], [], [], [], channel.botIdentity, [
+  if (activeRun && !activeRun.interrupted && activeRun.run.steer) {
+    const steerInstructions = [
       '这是一条在任务执行过程中的实时插话（steer）。请结合当前进度调整方向，不要把它当成一个全新的独立任务重新开始。',
-    ]);
+    ];
     try {
-      const accepted = await activeRun.run.steer(steerPrompt);
+      const steerAttachments =
+        emsg.resources.length > 0
+          ? await media.resolve(
+              emsg.resources.map((resource) => ({ messageId: emsg.messageId, resource })),
+              controls.profileConfig.attachments,
+            )
+          : [];
+      const steerPrompt = buildPrompt(
+        [emsg],
+        steerAttachments,
+        [],
+        [],
+        channel.botIdentity,
+        steerInstructions,
+      );
+      const images =
+        agent.id === 'codex'
+          ? steerAttachments
+              .filter(
+                (attachment) =>
+                  attachment.kind === 'image' && attachment.decision === 'accepted',
+              )
+              .map((attachment) => attachment.path)
+          : [];
+      const accepted = await activeRun.run.steer(
+        steerPrompt,
+        images.length > 0 ? { images } : undefined,
+      );
       if (accepted) {
-        log.info('intake', 'steer', { scope, msgId: emsg.messageId });
+        log.info('intake', 'steer', {
+          scope,
+          msgId: emsg.messageId,
+          attachments: steerAttachments.length,
+        });
         return;
       }
     } catch (err) {

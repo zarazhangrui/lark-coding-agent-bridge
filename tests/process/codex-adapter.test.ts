@@ -177,12 +177,13 @@ describe('CodexAdapter app-server contract', () => {
     });
   });
 
-  it('steers an active turn through turn/steer', async () => {
+  it('steers an active turn through turn/steer, forwarding images', async () => {
     const fake = await createFakeCodex({
       scenario: [],
       onSteer: [agentMessage('steered answer', 'm2'), turnCompleted('completed')],
     });
     cleanup.push(fake.dir);
+    const image = join(fake.dir, 'steer.png');
 
     const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
       runId: 'run-steer',
@@ -195,7 +196,7 @@ describe('CodexAdapter app-server contract', () => {
       done: false,
       value: { type: 'system', threadId: 'thread-fake' },
     });
-    expect(await run.steer?.('change direction')).toBe(true);
+    expect(await run.steer?.('change direction', { images: [image] })).toBe(true);
 
     const rest: AgentEvent[] = [];
     for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
@@ -210,7 +211,10 @@ describe('CodexAdapter app-server contract', () => {
     expect(steer.params).toMatchObject({
       threadId: 'thread-fake',
       expectedTurnId: 'turn-fake',
-      input: [{ type: 'text', text: 'change direction', text_elements: [] }],
+      input: [
+        { type: 'text', text: 'change direction', text_elements: [] },
+        { type: 'localImage', path: image },
+      ],
     });
   });
 

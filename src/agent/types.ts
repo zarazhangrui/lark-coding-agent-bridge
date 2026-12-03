@@ -48,6 +48,14 @@ export interface AgentRunOptions {
   stopGraceMs?: number;
 }
 
+export interface AgentSteerOptions {
+  /**
+   * Local image paths to send alongside the steering text. Adapters that can
+   * only inject text ignore this; the prompt already carries attachment paths.
+   */
+  images?: readonly string[];
+}
+
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
@@ -60,7 +68,7 @@ export interface AgentRun {
    *
    * Adapters that don't support mid-turn input omit this method.
    */
-  steer?(prompt: string): boolean | Promise<boolean>;
+  steer?(prompt: string, options?: AgentSteerOptions): boolean | Promise<boolean>;
   /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.
    * Resolves true if it exited within the window, false if the timer
