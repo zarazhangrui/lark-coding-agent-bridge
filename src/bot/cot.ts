@@ -209,10 +209,12 @@ export class CotPublisher {
       this.timer = undefined;
     }
     await this.flush();
-    if (this.disabled || !this.ref) return;
+    if (!this.ref) return;
+    // Failed updates stop appending events, but the existing bubble still needs closing.
+    const completionReason = this.disabled ? 'error' : reason;
     try {
-      await this.client.complete(this.ref, reason);
-      log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
+      await this.client.complete(this.ref, completionReason);
+      log.info('cot', 'completed', { cotId: this.ref.cotId, reason: completionReason });
     } catch (err) {
       log.warn('cot', 'complete-failed', { err: err instanceof Error ? err.message : String(err) });
     }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { consumeCotEvents, CotClient, CotPublisher, cotBriefToolTitle, finalAnswerOnlyState } from '../../../src/bot/cot.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
 import type { RunState } from '../../../src/card/run-state.js';
@@ -126,6 +126,8 @@ describe('COT event mapping', () => {
 
     expect(client.createCalls).toHaveLength(1);
     expect(publisher.disabled).toBe(true);
+    await publisher.finish('done');
+    expect(client.completed).toEqual([]);
   });
 
   it('disables the publisher when the create returns unusable ids and never retries', async () => {
@@ -145,6 +147,8 @@ describe('COT event mapping', () => {
 
     expect(client.createCalls).toHaveLength(1);
     expect(publisher.disabled).toBe(true);
+    await publisher.finish('done');
+    expect(client.completed).toEqual([]);
   });
 
   it('addresses CoT create to the chat with the origin message id', async () => {
@@ -163,7 +167,7 @@ describe('COT event mapping', () => {
     expect(calls[0]?.body).toMatchObject({ receive_id: 'oc_chat', origin_message_id: 'om_origin' });
   });
 
-  it('marks the publisher degraded when COT updates fail', async () => {
+  it('closes the degraded COT bubble when the final update fails', async () => {
     const client = new FakeCotClient();
     client.failUpdate = new Error('field validation failed');
     const publisher = new CotPublisher({
@@ -183,7 +187,38 @@ describe('COT event mapping', () => {
 
     expect(publisher.disabled).toBe(true);
     expect(publisher.degradedReason).toBe('field validation failed');
-    expect(client.completed).toEqual([]);
+    expect(client.completed).toEqual(['error']);
+  });
+
+  it('closes the COT bubble after a background update has disabled publishing', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new FakeCotClient();
+      client.failUpdate = new Error('content too long');
+      const publisher = new CotPublisher({
+        client,
+        chatId: 'oc_chat',
+        originMessageId: 'om_origin',
+        runId: 'run-background-failure',
+        scope: 'oc_chat',
+        inputPreview: 'run',
+      });
+      await publisher.start();
+
+      await vi.advanceTimersByTimeAsync(600);
+      expect(publisher.disabled).toBe(true);
+      expect(client.completed).toEqual([]);
+
+      await consumeCotEvents(iterate([
+        { type: 'done', terminationReason: 'normal' },
+      ]), publisher, { detail: 'brief' });
+
+      expect(publisher.degradedReason).toBe('content too long');
+      expect(client.completed).toEqual(['error']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
