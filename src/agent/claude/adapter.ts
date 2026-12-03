@@ -147,13 +147,21 @@ export class ClaudeAdapter implements AgentAdapter {
     // a value derived from preferences.
     const stopGraceMs = opts.stopGraceMs ?? 5000;
 
+    // Set as soon as the turn's terminal event is produced (before it is
+    // handed to the consumer). The child can still be alive and its stdin
+    // still writable for a short teardown window; steering into that window
+    // would be silently lost (while still reporting success), so latch it.
+    const state = { finished: false };
+
     return {
       runId: opts.runId,
       events: endStdinOnTerminal(
         createEventStream(child, stderrChunks, () => runtimeError),
         child.stdin,
+        state,
       ),
       steer(prompt: string): boolean {
+        if (state.finished) return false;
         if (child.exitCode !== null || child.signalCode !== null) return false;
         return writeUserMessage(child.stdin, prompt);
       },
@@ -306,17 +314,28 @@ function writeUserMessage(stdin: Writable, text: string): boolean {
 /**
  * Close stdin as soon as the turn produces a terminal event, so the CLI exits
  * on its own instead of idling on the open stream-json input pipe.
+ *
+ * `state.finished` is latched before the terminal event is yielded and stdin
+ * is ended first, so a steer() that races the teardown sees the turn as over
+ * and reports false instead of writing into a pipe nobody reads.
  */
 async function* endStdinOnTerminal(
   events: AsyncIterable<AgentEvent>,
   stdin: Writable,
+  state: { finished: boolean },
 ): AsyncGenerator<AgentEvent> {
   try {
     for await (const event of events) {
+      if (event.type === 'done' || event.type === 'error') {
+        state.finished = true;
+        if (stdin.writable) stdin.end();
+        yield event;
+        return;
+      }
       yield event;
-      if (event.type === 'done' || event.type === 'error') return;
     }
   } finally {
+    state.finished = true;
     if (stdin.writable) stdin.end();
   }
 }

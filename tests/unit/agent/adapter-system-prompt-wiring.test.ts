@@ -108,7 +108,11 @@ describe('CodexAdapter system prompt wiring', () => {
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
     await vi.waitFor(() => expect(prompts).toHaveLength(1));
 
-    expect(spawnMock.spawnProcess.mock.calls[0]?.[1]).toEqual(['app-server']);
+    expect(spawnMock.spawnProcess.mock.calls[0]?.[1]).toEqual([
+      'app-server',
+      '-c',
+      'shell_environment_policy.inherit=all',
+    ]);
     expect(prompts[0]).toBe(
       prefixBridgeSystemPrompt('hi', { openId: 'ou_bot_self', name: 'Bridge' }),
     );

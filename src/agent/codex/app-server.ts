@@ -20,10 +20,24 @@ export interface CodexAppServerOptions {
 
 type CodexChild = SpawnedProcessByStdio<Writable, Readable, Readable>;
 
+type RequestId = string | number;
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
+
+/** Upper bound for ordinary JSON-RPC round trips (initialize/thread/turn). */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Steer responses are ack-only; a slow one means the turn is gone. */
+const STEER_REQUEST_TIMEOUT_MS = 10_000;
+/** Cap on how long steer()/stop() wait for an in-flight turn/start ack. */
+const TURN_START_WAIT_MS = 5_000;
+/** Keep only the tail of stderr for the exit diagnostic. */
+const MAX_STDERR_BYTES = 64 * 1024;
+/** A stderr line longer than this is truncated instead of buffered forever. */
+const MAX_STDERR_LINE_CHARS = 8_192;
 
 /**
  * One run over the Codex app-server JSON-RPC protocol.
@@ -41,7 +55,8 @@ export class CodexAppServerRun implements AgentRun {
   private readonly opts: CodexAppServerOptions;
   private readonly child: CodexChild;
   private readonly stderrChunks: Buffer[] = [];
-  private readonly pendingRequests = new Map<number, PendingRequest>();
+  private stderrBytes = 0;
+  private readonly pendingRequests = new Map<RequestId, PendingRequest>();
   private readonly startedItems = new Set<string>();
 
   private nextRequestId = 1;
@@ -61,11 +76,18 @@ export class CodexAppServerRun implements AgentRun {
   constructor(opts: CodexAppServerOptions) {
     this.opts = opts;
     this.runId = opts.runId;
-    this.child = spawnProcess(opts.binary, ['app-server'], {
-      cwd: opts.cwd,
-      env: opts.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }) as CodexChild;
+    // `app-server` inherits the process env by default only for a filtered
+    // set; force the full environment so lark-cli inside the turn sees the
+    // same keychain/profile env as a user terminal.
+    this.child = spawnProcess(
+      opts.binary,
+      ['app-server', '-c', 'shell_environment_policy.inherit=all'],
+      {
+        cwd: opts.cwd,
+        env: opts.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    ) as CodexChild;
 
     this.attachListeners();
     void this.start();
@@ -76,6 +98,9 @@ export class CodexAppServerRun implements AgentRun {
       [Symbol.asyncIterator]: (): AsyncIterator<AgentEvent> => ({
         next: () => this.nextEvent(),
         return: async () => {
+          // An early consumer exit (e.g. the bridge tearing the run down)
+          // must also close stdin so the app-server doesn't idle forever.
+          if (this.child.stdin.writable) this.child.stdin.end();
           this.complete();
           return { done: true, value: undefined };
         },
@@ -93,23 +118,26 @@ export class CodexAppServerRun implements AgentRun {
       return false;
     }
     // A user message can arrive between thread/start and the turn/start
-    // response. Wait for that in-flight acknowledgment so the steer still
-    // targets the turn instead of being dropped.
-    if (!this.activeTurnId && this.turnStartPromise) {
-      await this.turnStartPromise.catch(() => undefined);
-    }
-    if (!this.activeTurnId) return false;
+    // response. Wait (bounded) for that in-flight acknowledgment so the steer
+    // still targets the turn instead of being dropped, or hanging forever if
+    // the server never answers.
+    await this.waitForTurnStart(TURN_START_WAIT_MS);
+    if (!this.activeTurnId || this.completed || this.stopRequested) return false;
     const turnId = this.activeTurnId;
     const input: unknown[] = [
       { type: 'text', text: prompt, text_elements: [] },
       ...(options?.images ?? []).map((path) => ({ type: 'localImage', path })),
     ];
     try {
-      await this.request('turn/steer', {
-        threadId: this.threadId,
-        expectedTurnId: turnId,
-        input,
-      });
+      await this.request(
+        'turn/steer',
+        {
+          threadId: this.threadId,
+          expectedTurnId: turnId,
+          input,
+        },
+        STEER_REQUEST_TIMEOUT_MS,
+      );
       log.info('codex', 'steered', { runId: this.runId, threadId: this.threadId, turnId });
       return true;
     } catch (err) {
@@ -128,16 +156,18 @@ export class CodexAppServerRun implements AgentRun {
       return;
     }
     this.stopRequested = true;
-    // The turn may still be awaiting its turn/start acknowledgment; wait for
-    // it so the interrupt can carry the right turn id.
-    if (!this.activeTurnId && this.turnStartPromise) {
-      await this.turnStartPromise.catch(() => undefined);
-    }
+    // The turn may still be awaiting its turn/start acknowledgment; wait
+    // (bounded) for it so the interrupt can carry the right turn id.
+    await this.waitForTurnStart(Math.min(this.opts.stopGraceMs, TURN_START_WAIT_MS));
     if (this.threadId && this.activeTurnId) {
-      void this.request('turn/interrupt', {
-        threadId: this.threadId,
-        turnId: this.activeTurnId,
-      }).catch(() => {
+      void this.request(
+        'turn/interrupt',
+        {
+          threadId: this.threadId,
+          turnId: this.activeTurnId,
+        },
+        STEER_REQUEST_TIMEOUT_MS,
+      ).catch(() => {
         /* the process is about to be killed anyway */
       });
     }
@@ -154,7 +184,14 @@ export class CodexAppServerRun implements AgentRun {
         this.child.kill('SIGKILL');
       }
     }
-    this.complete();
+    // If the process never produced a terminal event (e.g. it hung and was
+    // SIGKILLed), synthesize the interrupted terminal so consumers never
+    // wait forever for the end of the stream.
+    if (!this.completed) {
+      this.emitTerminal({ type: 'done', threadId: this.threadId, terminationReason: 'interrupted' });
+    } else {
+      this.complete();
+    }
   }
 
   waitForExit(timeoutMs: number): Promise<boolean> {
@@ -172,6 +209,27 @@ export class CodexAppServerRun implements AgentRun {
     });
   }
 
+  /**
+   * Wait for an in-flight turn/start acknowledgment, bounded so a server that
+   * never answers can't wedge steer()/stop() (and with them the intake path).
+   */
+  private async waitForTurnStart(timeoutMs: number): Promise<void> {
+    const pending = this.turnStartPromise;
+    if (this.activeTurnId || !pending) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        pending.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private attachListeners(): void {
     const rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => this.handleLine(line));
@@ -179,6 +237,12 @@ export class CodexAppServerRun implements AgentRun {
     let stderrBuffer = '';
     this.child.stderr.on('data', (chunk: Buffer) => {
       this.stderrChunks.push(chunk);
+      this.stderrBytes += chunk.length;
+      // Keep memory bounded on a noisy server: drop the oldest chunks once we
+      // exceed the cap. The tail is what matters for an exit diagnostic.
+      while (this.stderrBytes > MAX_STDERR_BYTES && this.stderrChunks.length > 1) {
+        this.stderrBytes -= this.stderrChunks.shift()?.length ?? 0;
+      }
       stderrBuffer += chunk.toString('utf8');
       let nl = stderrBuffer.indexOf('\n');
       while (nl !== -1) {
@@ -186,6 +250,11 @@ export class CodexAppServerRun implements AgentRun {
         stderrBuffer = stderrBuffer.slice(nl + 1);
         if (line.trim()) log.warn('codex', 'stderr', { line });
         nl = stderrBuffer.indexOf('\n');
+      }
+      // A newline-less flood would otherwise grow the line buffer unbounded.
+      if (stderrBuffer.length > MAX_STDERR_LINE_CHARS) {
+        log.warn('codex', 'stderr', { line: truncate(stderrBuffer, 2_000) });
+        stderrBuffer = '';
       }
     });
 
@@ -212,6 +281,7 @@ export class CodexAppServerRun implements AgentRun {
         clientInfo: { name: 'lark-channel-bridge', title: null, version: '0.0.0' },
         capabilities: null,
       });
+      if (this.stopRequested) return;
       this.notify('initialized');
 
       const threadParams = {
@@ -220,13 +290,8 @@ export class CodexAppServerRun implements AgentRun {
         approvalPolicy: 'never',
         sandbox: this.opts.sandbox,
       };
-      const threadResult = this.opts.threadId
-        ? await this.request('thread/resume', {
-            ...threadParams,
-            threadId: this.opts.threadId,
-            excludeTurns: true,
-          })
-        : await this.request('thread/start', threadParams);
+      const threadResult = await this.resolveThread(threadParams);
+      if (this.stopRequested) return;
       const threadId = stringValue(recordValue(recordValue(threadResult)?.thread)?.id);
       if (!threadId) throw new Error('codex app-server returned no thread id');
       this.threadId = threadId;
@@ -244,7 +309,34 @@ export class CodexAppServerRun implements AgentRun {
       );
       await this.turnStartPromise;
     } catch (err) {
+      // A stop() racing startup already owns the terminal event; don't
+      // override the interrupted outcome with a spurious failure.
+      if (this.stopRequested || this.completed) return;
       this.fail(err);
+    }
+  }
+
+  /**
+   * Resume the stored thread, falling back to a fresh thread/start when the
+   * server no longer knows it (deleted/rolled-back state). Keeps the run
+   * alive instead of failing the whole turn over a stale thread id.
+   */
+  private async resolveThread(threadParams: Record<string, unknown>): Promise<unknown> {
+    if (!this.opts.threadId) return this.request('thread/start', threadParams);
+    try {
+      return await this.request('thread/resume', {
+        ...threadParams,
+        threadId: this.opts.threadId,
+        excludeTurns: true,
+      });
+    } catch (err) {
+      if (this.stopRequested || this.completed) throw err;
+      log.warn('codex', 'resume-failed', {
+        runId: this.runId,
+        threadId: this.opts.threadId,
+        error: errorText(err) ?? 'unknown error',
+      });
+      return this.request('thread/start', threadParams);
     }
   }
 
@@ -259,7 +351,11 @@ export class CodexAppServerRun implements AgentRun {
       return;
     }
 
-    const id = typeof message.id === 'number' ? message.id : undefined;
+    // JSON-RPC ids may be numbers or strings; accept both so a server request
+    // with a string id isn't mistaken for a notification (and left hanging).
+    const rawId = message.id;
+    const id: RequestId | undefined =
+      typeof rawId === 'number' || typeof rawId === 'string' ? rawId : undefined;
     const method = stringValue(message.method);
     if (method && id !== undefined) {
       // Server-initiated request (approvals etc.). Approval policy is forced to
@@ -278,9 +374,10 @@ export class CodexAppServerRun implements AgentRun {
     }
   }
 
-  private handleResponse(id: number, message: Record<string, unknown>): void {
+  private handleResponse(id: RequestId, message: Record<string, unknown>): void {
     const pending = this.pendingRequests.get(id);
     if (!pending) return;
+    clearTimeout(pending.timer);
     this.pendingRequests.delete(id);
     if (message.error !== undefined) {
       pending.reject(new Error(errorText(message.error)));
@@ -305,6 +402,9 @@ export class CodexAppServerRun implements AgentRun {
       case 'turn/completed':
         this.handleTurnCompleted(params);
         return;
+      case 'thread/tokenUsage/updated':
+        this.handleUsage(params);
+        return;
       case 'error': {
         const message = errorText(params) ?? 'codex error';
         this.lastNonTerminalError = message;
@@ -314,6 +414,45 @@ export class CodexAppServerRun implements AgentRun {
       default:
         return;
     }
+  }
+
+  /**
+   * Map Codex's token-usage notification onto the generic usage event. The
+   * server reports both camelCase (app-server protocol) and snake_case
+   * variants depending on version, so accept either.
+   */
+  private handleUsage(params: unknown): void {
+    const record = recordValue(params);
+    if (!record) return;
+    const usage = recordValue(record.tokenUsage) ?? recordValue(record.usage);
+    if (!usage) return;
+    const totals = recordValue(usage.total) ?? recordValue(usage.last) ?? usage;
+    const inputTokens = numberValue(totals.inputTokens ?? totals.input_tokens);
+    const outputTokens = numberValue(totals.outputTokens ?? totals.output_tokens);
+    const cachedInputTokens = numberValue(
+      totals.cachedInputTokens ?? totals.cached_input_tokens,
+    );
+    const reasoningOutputTokens = numberValue(
+      totals.reasoningOutputTokens ?? totals.reasoning_output_tokens,
+    );
+    const costUsd = numberValue(totals.costUsd ?? totals.cost_usd);
+    if (
+      inputTokens === undefined &&
+      outputTokens === undefined &&
+      cachedInputTokens === undefined &&
+      reasoningOutputTokens === undefined &&
+      costUsd === undefined
+    ) {
+      return;
+    }
+    this.pushEvent({
+      type: 'usage',
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    });
   }
 
   private handleItemStarted(params: unknown): void {
@@ -410,9 +549,14 @@ export class CodexAppServerRun implements AgentRun {
     if (pending) this.pushEvent({ type: 'text', delta: pending });
     const stderr = Buffer.concat(this.stderrChunks).toString('utf8').trim();
     const detail = stderr ? `: ${stderr.slice(0, 500)}` : '';
+    // A server-notified error (e.g. a failed turn) usually explains the exit
+    // better than the bare exit code.
+    const lastError = this.lastNonTerminalError
+      ? ` (last error: ${truncate(this.lastNonTerminalError, 300)})`
+      : '';
     this.emitTerminal({
       type: 'error',
-      message: `codex app-server exited with code ${code ?? signal ?? 'unknown'}${detail}`,
+      message: `codex app-server exited with code ${code ?? signal ?? 'unknown'}${detail}${lastError}`,
       terminationReason: 'failed',
     });
   }
@@ -429,11 +573,23 @@ export class CodexAppServerRun implements AgentRun {
     if (this.child.pid !== undefined) this.child.kill('SIGTERM');
   }
 
-  private request(method: string, params?: unknown): Promise<unknown> {
+  private request(
+    method: string,
+    params?: unknown,
+    timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<unknown> {
     const id = this.nextRequestId++;
     return new Promise<unknown>((resolve, reject) => {
-      this.pendingRequests.set(id, { resolve, reject });
+      // Bound every round trip: a hung server must not hang the caller
+      // (steer / stop / startup) indefinitely.
+      const timer = setTimeout(() => {
+        this.pendingRequests.delete(id);
+        reject(new Error(`codex app-server request timed out after ${timeoutMs}ms: ${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingRequests.set(id, { resolve, reject, timer });
       if (!this.send({ id, method, ...(params === undefined ? {} : { params }) })) {
+        clearTimeout(timer);
         this.pendingRequests.delete(id);
         reject(new Error('codex app-server stdin is closed'));
       }
@@ -457,6 +613,7 @@ export class CodexAppServerRun implements AgentRun {
 
   private rejectPending(): void {
     for (const [id, pending] of this.pendingRequests) {
+      clearTimeout(pending.timer);
       this.pendingRequests.delete(id);
       pending.reject(new Error('codex app-server exited'));
     }
@@ -533,7 +690,12 @@ function errorText(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   const record = recordValue(value);
   if (!record) return undefined;
-  return stringValue(record.message) ?? stringValue(record.error);
+  // `error` is either a string or a nested { message, code, data } object —
+  // the `error` notification wraps it that way, and dropping the nested
+  // message used to leave failures without any explanation.
+  const direct = stringValue(record.message) ?? stringValue(record.error);
+  if (direct) return direct;
+  return errorText(record.error);
 }
 
 function truncate(value: string, max: number): string {

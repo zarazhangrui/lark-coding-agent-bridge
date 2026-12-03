@@ -57,6 +57,11 @@ export class CodexAdapter implements AgentAdapter {
         reason: 'app-server transport has no --ignore-user-config equivalent',
       });
     }
+    if (opts.ignoreRules === true) {
+      log.warn('agent', 'codex-ignore-rules-unsupported', {
+        reason: 'app-server transport has no --ignore-rules equivalent',
+      });
+    }
   }
 
   setBotIdentity(identity: AgentBotIdentity): void {

@@ -68,6 +68,26 @@ describe('ClaudeAdapter steering', () => {
     expect(await run.steer?.('too late')).toBe(false);
     await run.stop();
   });
+
+  it('rejects steering once the turn produced its terminal event', async () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = new ClaudeAdapter();
+
+    const run = adapter.run({ runId: 'r2', prompt: 'start', cwd: '/tmp', stopGraceMs: 10 });
+    const iterator = run.events[Symbol.asyncIterator]();
+    child.stdout.write(`${JSON.stringify({ type: 'result', session_id: 's1' })}\n`);
+
+    expect(await iterator.next()).toEqual({
+      done: false,
+      value: { type: 'done', sessionId: 's1', terminationReason: 'normal' },
+    });
+    // The child is still alive here (its exit hasn't fired), but the turn is
+    // over — steering must report false so intake queues instead of dropping.
+    expect(child.exitCode).toBeNull();
+    expect(await run.steer?.('too late')).toBe(false);
+    await run.stop();
+  });
 });
 
 function collectLines(stream: PassThrough, count: number): Promise<string[]> {

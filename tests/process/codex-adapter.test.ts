@@ -20,6 +20,8 @@ interface FakeCodexOptions {
   /** Notifications emitted after a successful turn/steer. */
   onSteer?: Array<{ method: string; params: unknown }>;
   steerError?: boolean;
+  /** Reject thread/resume so the adapter must fall back to thread/start. */
+  resumeError?: boolean;
   exitOnInterrupt?: boolean;
   exitAfterScenario?: boolean;
   exitCode?: number;
@@ -88,7 +90,11 @@ describe('CodexAdapter app-server contract', () => {
     ]);
 
     const meta = await readMeta(fake.metaPath);
-    expect(meta.argv).toEqual(['app-server']);
+    expect(meta.argv).toEqual([
+      'app-server',
+      '-c',
+      'shell_environment_policy.inherit=all',
+    ]);
     expect(await realpath(meta.cwd)).toBe(cwd);
     expect(meta.env).toMatchObject({
       LARK_CHANNEL: '1',
@@ -361,6 +367,97 @@ describe('CodexAdapter app-server contract', () => {
     });
   });
 
+  it('falls back to thread/start when resume is rejected', async () => {
+    const fake = await createFakeCodex({
+      scenario: [turnCompleted('completed')],
+      resumeError: true,
+    });
+    cleanup.push(fake.dir);
+
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-resume-fallback',
+      prompt: 'stale thread',
+      cwd: await realpath(fake.dir),
+      threadId: 'thread-old',
+    });
+
+    expect(await collect(run.events)).toEqual([
+      { type: 'system', threadId: 'thread-fake' },
+      { type: 'done', threadId: 'thread-fake', terminationReason: 'normal' },
+    ]);
+    const methodsSeen = methods(await readRequests(fake.recordPath));
+    expect(methodsSeen).toContain('thread/resume');
+    expect(methodsSeen).toContain('thread/start');
+    expect(methodsSeen.indexOf('thread/start')).toBeGreaterThan(
+      methodsSeen.indexOf('thread/resume'),
+    );
+  });
+
+  it('maps token usage notifications onto usage events', async () => {
+    const fake = await createFakeCodex({
+      scenario: [
+        {
+          delayMs: 1,
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: 'thread-fake',
+            turnId: 'turn-fake',
+            tokenUsage: {
+              total: {
+                inputTokens: 120,
+                cachedInputTokens: 30,
+                outputTokens: 40,
+                reasoningOutputTokens: 7,
+              },
+            },
+          },
+        },
+        turnCompleted('completed'),
+      ],
+    });
+    cleanup.push(fake.dir);
+
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-usage',
+      prompt: 'usage',
+      cwd: await realpath(fake.dir),
+    });
+
+    const events = await collect(run.events);
+    expect(events).toContainEqual({
+      type: 'usage',
+      inputTokens: 120,
+      cachedInputTokens: 30,
+      outputTokens: 40,
+      reasoningOutputTokens: 7,
+    });
+  });
+
+  it('surfaces the nested message from an error notification on failure', async () => {
+    const fake = await createFakeCodex({
+      scenario: [
+        { delayMs: 1, method: 'error', params: { error: { message: 'model exploded' } } },
+        {
+          delayMs: 1,
+          method: 'turn/completed',
+          params: { turn: { status: 'failed' } },
+        },
+      ],
+    });
+    cleanup.push(fake.dir);
+
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-error-notification',
+      prompt: 'fail',
+      cwd: await realpath(fake.dir),
+    });
+
+    const events = await collect(run.events);
+    const last = events.at(-1) as { type: string; message?: string };
+    expect(last.type).toBe('error');
+    expect(last.message).toContain('model exploded');
+  });
+
   it('surfaces spawn errors as stream error events', async () => {
     const missing = join(tmpdir(), `missing-codex-${Date.now()}`);
     const run = new CodexAdapter({ binary: missing, profileStateDir: tmpdir() }).run({
@@ -442,6 +539,7 @@ async function createFakeCodex(options: FakeCodexOptions = {}): Promise<FakeBina
         scenario: options.scenario ?? [],
         onSteer: options.onSteer ?? [],
         steerError: options.steerError === true,
+        resumeError: options.resumeError === true,
         exitOnInterrupt: options.exitOnInterrupt === true,
         exitAfterScenario: options.exitAfterScenario === true,
         exitCode: options.exitCode ?? 0,
@@ -488,10 +586,17 @@ async function createFakeCodex(options: FakeCodexOptions = {}): Promise<FakeBina
       '  switch (method) {',
       '    case "initialize": send({ id, result: { userAgent: "fake" } }); return;',
       '    case "initialized": return;',
-      '    case "thread/start":',
       '    case "thread/resume":',
+      '      if (opts.resumeError) {',
+      '        send({ id, error: { code: -32000, message: "thread not found" } });',
+      '        return;',
+      '      }',
       '      send({ id, result: { thread: { id: (params && params.threadId) || opts.threadId } } });',
       '      setTimeout(() => notif("thread/started", { thread: { id: (params && params.threadId) || opts.threadId } }), 1);',
+      '      return;',
+      '    case "thread/start":',
+      '      send({ id, result: { thread: { id: opts.threadId } } });',
+      '      setTimeout(() => notif("thread/started", { thread: { id: opts.threadId } }), 1);',
       '      return;',
       '    case "turn/start":',
       '      send({ id, result: { turn: { id: opts.turnId, status: "inProgress" } } });',
