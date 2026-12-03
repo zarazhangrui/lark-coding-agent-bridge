@@ -53,6 +53,15 @@ export interface AgentRun {
   readonly events: AsyncIterable<AgentEvent>;
   stop(): Promise<void>;
   /**
+   * Inject an additional user message into the in-flight turn (native
+   * steering). Resolves true when the adapter accepted it; false when the
+   * run cannot accept more input (already finishing, interrupted, or the
+   * agent rejected the steer) so the caller can fall back to queuing.
+   *
+   * Adapters that don't support mid-turn input omit this method.
+   */
+  steer?(prompt: string): boolean | Promise<boolean>;
+  /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.
    * Resolves true if it exited within the window, false if the timer
    * fired first (caller usually wants to fall back to stop()).

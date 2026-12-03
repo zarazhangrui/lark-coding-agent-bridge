@@ -783,6 +783,35 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  // Native steering: while a run is in flight, inject text-only messages into
+  // the active turn instead of waiting for the queue to drain. Adapters that
+  // can't steer (or reject this particular message) fall through to the
+  // pending queue below, preserving the old "next batch" behavior.
+  const activeRun = activeRuns.get(scope);
+  if (
+    activeRun &&
+    !activeRun.interrupted &&
+    activeRun.run.steer &&
+    emsg.resources.length === 0
+  ) {
+    const steerPrompt = buildPrompt([emsg], [], [], [], channel.botIdentity, [
+      '这是一条在任务执行过程中的实时插话（steer）。请结合当前进度调整方向，不要把它当成一个全新的独立任务重新开始。',
+    ]);
+    try {
+      const accepted = await activeRun.run.steer(steerPrompt);
+      if (accepted) {
+        log.info('intake', 'steer', { scope, msgId: emsg.messageId });
+        return;
+      }
+    } catch (err) {
+      log.warn('intake', 'steer-failed', {
+        scope,
+        msgId: emsg.messageId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }

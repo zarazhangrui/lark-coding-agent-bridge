@@ -43,11 +43,17 @@ describe('ClaudeAdapter process contract', () => {
 
     expect(await realpath(record.cwd)).toBe(await realpath(fake.dir));
     expect(record.env.LARK_CHANNEL).toBe('1');
-    // The prompt goes via stdin, and the bridge system prompt via a temp file,
-    // so neither ever touches argv (which cmd.exe would mangle on Windows).
-    expect(record.stdin).toBe('hello');
-    expect(record.argv.slice(0, 7)).toEqual([
+    // The prompt goes via stdin as a stream-json user message, and the bridge
+    // system prompt via a temp file, so neither ever touches argv (which
+    // cmd.exe would mangle on Windows).
+    expect(JSON.parse(record.stdin.trim())).toMatchObject({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    });
+    expect(record.argv.slice(0, 9)).toEqual([
       '-p',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -123,7 +129,7 @@ describe('ClaudeAdapter process contract', () => {
     const record = await readRecord(fake.recordPath);
 
     expect(record.argv.slice(-4)).toEqual(['--resume', 'sess-old', '--model', 'sonnet']);
-    expect(record.argv[5]).toBe('bypassPermissions');
+    expect(record.argv[7]).toBe('bypassPermissions');
   });
 
   it('includes stderr when the process exits non-zero', async () => {
@@ -235,10 +241,10 @@ async function createFakeClaude(options: {
       'const argv = process.argv.slice(2);',
       'const spIdx = argv.indexOf("--append-system-prompt-file");',
       'const systemPrompt = spIdx !== -1 ? readFileSync(argv[spIdx + 1], "utf8") : null;',
-      'let stdin = "";',
-      'process.stdin.on("data", (c) => { stdin += c; });',
-      'process.stdin.on("end", () => {',
-      `  writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({`,
+      `const lines = ${JSON.stringify(options.lines)};`,
+      'const record = (stdin) => writeFileSync(',
+      `  ${JSON.stringify(recordPath)},`,
+      '  JSON.stringify({',
       '    argv,',
       '    stdin,',
       '    systemPrompt,',
@@ -250,11 +256,24 @@ async function createFakeClaude(options: {
       '      LARK_CHANNEL_CONFIG: process.env.LARK_CHANNEL_CONFIG,',
       '      LARKSUITE_CLI_CONFIG_DIR: process.env.LARKSUITE_CLI_CONFIG_DIR,',
       '    },',
-      '  }));',
-      `  const lines = ${JSON.stringify(options.lines)};`,
-      '  for (const line of lines) console.log(JSON.stringify(line));',
-      options.stderr ? `  process.stderr.write(${JSON.stringify(options.stderr)});` : '',
-      `  setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,
+      '  }),',
+      ');',
+      'let buffer = "";',
+      'let started = false;',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => {',
+      '  buffer += chunk;',
+      '  let i;',
+      '  while ((i = buffer.indexOf("\\n")) !== -1) {',
+      '    const message = buffer.slice(0, i);',
+      '    buffer = buffer.slice(i + 1);',
+      '    if (started || !message.trim()) continue;',
+      '    started = true;',
+      '    record(message);',
+      '    for (const line of lines) console.log(JSON.stringify(line));',
+      options.stderr ? `    process.stderr.write(${JSON.stringify(options.stderr)});` : '',
+      `    setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,
+      '  }',
       '});',
     ].filter(Boolean).join('\n'),
     'utf8',
