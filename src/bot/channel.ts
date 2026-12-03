@@ -65,7 +65,7 @@ import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
-import { addWorkingReaction, removeReaction } from './reaction';
+import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -343,6 +343,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           workspaces,
           activeRuns,
           pending,
+          media,
           msg,
           controls,
           chatModeCache,
@@ -619,6 +620,7 @@ interface IntakeDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  media: MediaCache;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -642,6 +644,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     workspaces,
     activeRuns,
     pending,
+    media,
     msg,
     controls,
     chatModeCache,
@@ -781,6 +784,95 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     const dropped = pending.cancel(scope);
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
+  }
+
+  // Native steering: while a run is in flight, inject the message into the
+  // active turn instead of waiting for the queue to drain. Attachments are
+  // resolved first so they travel as local paths in the prompt (both agents
+  // read them with their own tools); Codex also gets images as native
+  // localImage inputs. Adapters that can't steer (or reject this particular
+  // message) fall through to the pending queue below, preserving the old
+  // "next batch" behavior.
+  const activeRun = activeRuns.get(scope);
+  if (activeRun && !activeRun.interrupted && activeRun.run.steer) {
+    const steerInstructions = [
+      '这是一条在任务执行过程中的实时插话（steer）。请结合当前进度调整方向，不要把它当成一个全新的独立任务重新开始。',
+    ];
+    try {
+      // Resolve attachments WITHOUT the cache budget: enforcing it here would
+      // evict files the in-flight main run is still referencing.
+      const steerAttachments =
+        emsg.resources.length > 0
+          ? await media.resolve(
+              emsg.resources.map((resource) => ({ messageId: emsg.messageId, resource })),
+              { ...controls.profileConfig.attachments, cacheMaxBytes: undefined },
+            )
+          : [];
+      // A steer can itself be a reply-quote; carry the quoted content so the
+      // agent knows what "this" refers to, same as the batch path.
+      const quotes: QuotedContext[] = [];
+      const quoteTarget = replyQuoteTargetForMessage(emsg, chatMode);
+      if (quoteTarget && quoteTarget !== emsg.messageId) {
+        const quoted = await fetchQuotedContext(channel, quoteTarget);
+        if (quoted) {
+          quotes.push(quoted);
+          log.info('quote', 'fetched', {
+            messageId: quoteTarget,
+            type: quoted.rawContentType,
+            contentChars: quoted.content.length,
+          });
+        }
+      }
+      const steerPrompt = buildPrompt(
+        [emsg],
+        steerAttachments,
+        quotes,
+        [],
+        channel.botIdentity,
+        steerInstructions,
+      );
+      const images =
+        agent.id === 'codex'
+          ? steerAttachments
+              .filter(
+                (attachment) =>
+                  attachment.kind === 'image' && attachment.decision === 'accepted',
+              )
+              .map((attachment) => attachment.path)
+          : [];
+      // Messages arrive as concurrent intake calls. Serialize the actual steer
+      // writes per scope so they reach the agent in arrival order; media/quote
+      // resolution above still runs concurrently.
+      const accepted = await enqueueSteer(scope, async () => {
+        const current = activeRuns.get(scope);
+        // If the run finished (and possibly a new one started) while we were
+        // resolving attachments, don't leak this message into a different
+        // turn — fall through to the pending queue instead.
+        if (!current || current !== activeRun || current.interrupted) return false;
+        const run = current.run;
+        if (!run.steer) return false;
+        return run.steer(steerPrompt, images.length > 0 ? { images } : undefined);
+      });
+      if (accepted) {
+        // A "Get" reaction tells the user this message was merged into the
+        // running turn instead of starting a new one. Fire-and-forget: the
+        // steer already succeeded, a lost decoration must not matter.
+        void addSteerReaction(channel, emsg.messageId);
+        log.info('intake', 'steer', {
+          scope,
+          msgId: emsg.messageId,
+          attachments: steerAttachments.length,
+          quotes: quotes.length,
+        });
+        return;
+      }
+    } catch (err) {
+      log.warn('intake', 'steer-failed', {
+        scope,
+        msgId: emsg.messageId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   const size = pending.push(scope, emsg);
@@ -1798,6 +1890,28 @@ function scheduleWorkingReactionCleanup(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Serialize steer writes per scope. intakeMessage runs concurrently for rapid
+ * messages, so without this two steers can reach the agent in the wrong order
+ * (or interleave with a media download finishing first). Ordered task, then a
+ * self-cleaning tail so the map doesn't grow per chat.
+ */
+const steerWrites = new Map<string, Promise<void>>();
+
+function enqueueSteer<T>(scope: string, task: () => Promise<T>): Promise<T> {
+  const previous = steerWrites.get(scope) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  steerWrites.set(scope, tail);
+  void tail.then(() => {
+    if (steerWrites.get(scope) === tail) steerWrites.delete(scope);
+  });
+  return run;
 }
 
 function buildPrompt(

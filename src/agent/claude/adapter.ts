@@ -70,8 +70,14 @@ export class ClaudeAdapter implements AgentAdapter {
     // special characters ever reach the shell.
     const systemPromptFile = writeSystemPromptFile(buildBridgeSystemPrompt(this.botIdentity));
 
+    // `--input-format stream-json` keeps the stdin pipe open for the whole
+    // turn. While the turn is running, another user message written to stdin
+    // is injected into it natively — Claude Code's real-time steering. We close
+    // stdin when the turn's `result` arrives so the process exits on its own.
     const args = [
       '-p',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -132,7 +138,7 @@ export class ClaudeAdapter implements AgentAdapter {
     child.stdin.on('error', (err) => {
       log.warn('agent', 'stdin-error', { message: err.message });
     });
-    child.stdin.end(opts.prompt, 'utf8');
+    writeUserMessage(child.stdin, opts.prompt);
 
     // Default 5s if caller didn't specify — claude often has live
     // subprocesses (lark-cli waiting for OAuth, long Bash, etc.) and the
@@ -141,9 +147,24 @@ export class ClaudeAdapter implements AgentAdapter {
     // a value derived from preferences.
     const stopGraceMs = opts.stopGraceMs ?? 5000;
 
+    // Set as soon as the turn's terminal event is produced (before it is
+    // handed to the consumer). The child can still be alive and its stdin
+    // still writable for a short teardown window; steering into that window
+    // would be silently lost (while still reporting success), so latch it.
+    const state = { finished: false };
+
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
+      events: endStdinOnTerminal(
+        createEventStream(child, stderrChunks, () => runtimeError),
+        child.stdin,
+        state,
+      ),
+      steer(prompt: string): boolean {
+        if (state.finished) return false;
+        if (child.exitCode !== null || child.signalCode !== null) return false;
+        return writeUserMessage(child.stdin, prompt);
+      },
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
@@ -267,6 +288,55 @@ async function* createEventStream(
       message: `claude runtime error: ${runtimeError.message}`,
       terminationReason: 'failed',
     };
+  }
+}
+
+/**
+ * Write one user message in the CLI's stream-json input format. With
+ * `--input-format stream-json` the first write starts the turn; writes while
+ * the turn is running are injected into it as real-time steering.
+ */
+function writeUserMessage(stdin: Writable, text: string): boolean {
+  if (!stdin.writable) return false;
+  const message = {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+  };
+  try {
+    stdin.write(`${JSON.stringify(message)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Close stdin as soon as the turn produces a terminal event, so the CLI exits
+ * on its own instead of idling on the open stream-json input pipe.
+ *
+ * `state.finished` is latched before the terminal event is yielded and stdin
+ * is ended first, so a steer() that races the teardown sees the turn as over
+ * and reports false instead of writing into a pipe nobody reads.
+ */
+async function* endStdinOnTerminal(
+  events: AsyncIterable<AgentEvent>,
+  stdin: Writable,
+  state: { finished: boolean },
+): AsyncGenerator<AgentEvent> {
+  try {
+    for await (const event of events) {
+      if (event.type === 'done' || event.type === 'error') {
+        state.finished = true;
+        if (stdin.writable) stdin.end();
+        yield event;
+        return;
+      }
+      yield event;
+    }
+  } finally {
+    state.finished = true;
+    if (stdin.writable) stdin.end();
   }
 }
 
