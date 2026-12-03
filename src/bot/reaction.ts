@@ -16,13 +16,36 @@ export async function addWorkingReaction(
   channel: LarkChannel,
   messageId: string,
 ): Promise<string | undefined> {
+  return addReaction(channel, messageId, 'Typing');
+}
+
+/**
+ * Mark a message that was merged into an already-running turn via native
+ * steering, so the user can see at a glance that it didn't start a new turn.
+ * Uses the "加一" (JIAYI) emoji as a lightweight "+1 / appended" cue.
+ *
+ * Best effort, like addWorkingReaction: failures are logged, never thrown.
+ */
+export async function addSteerReaction(
+  channel: LarkChannel,
+  messageId: string,
+): Promise<string | undefined> {
+  return addReaction(channel, messageId, 'JIAYI');
+}
+
+async function addReaction(
+  channel: LarkChannel,
+  messageId: string,
+  emojiType: string,
+): Promise<string | undefined> {
   try {
-    const id = await channel.addReaction(messageId, 'Typing');
-    if (id) log.info('reaction', 'added', { messageId, reactionId: id });
+    const id = await channel.addReaction(messageId, emojiType);
+    if (id) log.info('reaction', 'added', { messageId, emojiType, reactionId: id });
     return id;
   } catch (err) {
     log.warn('reaction', 'add-failed', {
       messageId,
+      emojiType,
       err: err instanceof Error ? err.message : String(err),
     });
     return undefined;

@@ -65,7 +65,7 @@ import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
-import { addWorkingReaction, removeReaction } from './reaction';
+import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -828,6 +828,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         images.length > 0 ? { images } : undefined,
       );
       if (accepted) {
+        // A "+1" reaction tells the user this message was merged into the
+        // running turn instead of starting a new one. Fire-and-forget: the
+        // steer already succeeded, a lost decoration must not matter.
+        void addSteerReaction(channel, emsg.messageId);
         log.info('intake', 'steer', {
           scope,
           msgId: emsg.messageId,
