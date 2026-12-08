@@ -1,4 +1,4 @@
-export type BridgePromptSource = 'im' | 'card' | 'comment';
+export type BridgePromptSource = 'im' | 'card' | 'comment' | 'bot-added';
 
 export interface BridgePromptMention {
   openId?: string;

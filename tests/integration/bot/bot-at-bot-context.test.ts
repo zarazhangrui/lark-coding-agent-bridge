@@ -1,5 +1,5 @@
-import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import type { BotAddedEvent, NormalizedMessage } from '@larksuite/channel';
+import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
@@ -27,6 +27,7 @@ vi.mock('@larksuite/channel', async (importOriginal) => {
 import { startChannel } from '../../../src/bot/channel.js';
 
 interface MessageHandlerMap {
+  botAdded?: (event: BotAddedEvent) => Promise<void> | void;
   message?: (msg: NormalizedMessage) => Promise<void> | void;
 }
 
@@ -77,6 +78,39 @@ describe('bot identity injection into the agent adapter', () => {
     await startTestBridge(h);
 
     expect(h.agent.botIdentity).toEqual({ openId: 'ou_bot', name: 'Bridge' });
+  });
+});
+
+describe('group join prompt', () => {
+  it('only runs a configured local prompt in an allowed group, once per event', async () => {
+    const h = await createHarness();
+    await startTestBridge(h);
+    const onJoin = h.channel.handlers.botAdded!;
+    const invite = (chatId: string, eventId: string) =>
+      onJoin({ chatId, operator: { openId: 'ou_inviter' }, raw: { event_id: eventId } });
+
+    await invite('oc_chat', 'initial');
+    const file = join(h.tmp.profile, 'join-loop.md');
+    await writeFile(file, 'Run my onboarding skill');
+    await invite('oc_denied', 'denied');
+    await invite('oc_chat', '');
+    expect(h.agent.runOptions).toHaveLength(0);
+
+    await Promise.all([invite('oc_chat', 'join1'), invite('oc_chat', 'join1')]);
+    expect(h.agent.runOptions).toHaveLength(1);
+    const { prompt } = h.agent.runOptions[0]!;
+    expect(readSection(prompt, 'bridge_context')).toMatchObject({
+      source: 'bot-added', senderId: 'ou_inviter', chatId: 'oc_chat',
+    });
+    expect(readSection(prompt, 'user_input')).toEqual({ text: 'Run my onboarding skill' });
+
+    await writeFile(file, 'Use the updated prompt');
+    await invite('oc_chat', 'join2');
+    expect(h.agent.runOptions).toHaveLength(2);
+    expect(h.agent.runOptions[1]!.prompt).toContain('Use the updated prompt');
+    await writeFile(file, '   ');
+    await invite('oc_chat', 'join3');
+    expect(h.agent.runOptions).toHaveLength(2);
   });
 });
 
@@ -282,6 +316,7 @@ async function createHarness(): Promise<{
 }
 
 async function startTestBridge(h: {
+  tmp: TmpProfile;
   profileConfig: ReturnType<typeof createDefaultProfileConfig>;
   agent: FakeAgentAdapter;
   sessions: SessionStore;
@@ -290,6 +325,11 @@ async function startTestBridge(h: {
 }): Promise<void> {
   const bridge = await startChannel({
     cfg: h.profileConfig,
+    appPaths: {
+      mediaDir: join(h.tmp.profile, 'media'),
+      secretsFile: join(h.tmp.profile, 'secrets.enc'),
+      keystoreSaltFile: join(h.tmp.profile, '.keystore.salt'),
+    },
     agent: h.agent,
     sessions: h.sessions,
     workspaces: h.workspaces,
