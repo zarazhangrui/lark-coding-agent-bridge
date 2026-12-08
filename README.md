@@ -104,6 +104,12 @@ lark-channel-bridge restart --profile codex
 lark-channel-bridge status --profile codex
 ```
 
+### Run a prompt when the bot joins a group
+
+Subscribe the app to `im.chat.member.bot.added_v1` and grant `im:chat.members:bot_access` in the Feishu/Lark developer console. Put a prompt in `~/.lark-channel/profiles/<profile>/join-loop.md` (under `LARK_CHANNEL_HOME` if set). For example: “Read this group's announcement and post a three-sentence summary here.” The agent needs permission to read the announcement and send the message.
+
+On a new invitation, the bridge checks the inviter and group against the profile's normal group access policy and runs the prompt in the group's workspace and session. No mention is required. Redeliveries of a claimed event are skipped, including after a rejected or failed run. Each profile reads its own file at event time; edit it to change the next run, or clear/remove it to disable the feature. Existing memberships do not trigger a run.
+
 ## Commands
 
 ### Host CLI

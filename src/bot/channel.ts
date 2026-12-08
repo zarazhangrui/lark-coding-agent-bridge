@@ -1,9 +1,11 @@
 import type {
+  BotAddedEvent,
   LarkChannel,
   LarkChannelOptions,
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -332,7 +334,78 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  async function runJoinPrompt(evt: BotAddedEvent): Promise<void> {
+    const chatId = evt.chatId;
+    const senderId = evt.operator.openId;
+    const fields = { profile: controls.profile, chatId };
+    log.info('join-loop', 'received', fields);
+    if (!deps.appPaths || !callbackNonceStore) return;
+    // The SDK flattens the event header onto the raw payload.
+    const eventId = (evt.raw as { event_id?: unknown } | undefined)?.event_id;
+    if (typeof eventId !== 'string' || !eventId) {
+      log.warn('join-loop', 'missing-event-identity', fields);
+      return;
+    }
+    const key = `bot-added:${eventId}`;
+    if (callbackNonceStore.state(key)) return;
+    let task: string;
+    try {
+      task = (await readFile(join(dirname(deps.appPaths.mediaDir), 'join-loop.md'), 'utf8')).trim();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      task = '';
+    }
+    if (!task) {
+      log.info('join-loop', 'unconfigured', fields);
+      return;
+    }
+
+    const config = controls.profileConfig;
+    let access = canUseGroup(config, controls, chatId, senderId);
+    if (!access.ok && controls.ownerRefreshState === 'unknown') {
+      await controls.refreshOwner(channel);
+      access = canUseGroup(config, controls, chatId, senderId);
+    }
+    if (!access.ok) {
+      log.info('join-loop', 'denied', { ...fields, reason: access.reason });
+      return;
+    }
+    if (!callbackNonceStore.consume(key)) return;
+    await callbackNonceStore.flush();
+    const capability = config.agentKind === 'codex'
+      ? codexCapability(config)
+      : claudeCapability(config);
+    const flow = await startRunFlow({
+      scopeId: chatId,
+      scope: { source: 'im', chatId, actorId: senderId },
+      prompt: buildAgentPrompt({
+        context: { source: 'bot-added', chatType: 'group', chatId, senderId, botOpenId: channel.botIdentity?.openId },
+        instructions: BRIDGE_AGENT_INSTRUCTIONS,
+        userInput: task,
+      }),
+      access, capability, profileConfig: config, sessions, sessionCatalog,
+      workspaces, executor, attachments: [], now: Date.now(),
+      stopGraceMs: getAgentStopGraceMs(controls.cfg),
+      observability: { profile: controls.profile, agent: capability.agentId, source: 'bot-added', stage: 'submit' },
+    });
+    if (!flow.ok) {
+      log.warn('join-loop', 'rejected', { ...fields, reason: flow.rejectReason.code });
+      return;
+    }
+    let outcome = 'stream-ended';
+    for await (const event of flow.execution.subscribe()) {
+      recordRunSessionEvent({
+        scopeId: chatId, sessions, sessionCatalog, capability, policy: flow.policy, event,
+      });
+      if (event.type === 'error') outcome = 'failed';
+      if (event.type === 'done') outcome = event.terminationReason ?? 'normal';
+    }
+    if (outcome === 'normal') log.info('join-loop', 'completed', fields);
+    else log.warn('join-loop', 'incomplete', { ...fields, outcome });
+  }
+
   channel.on({
+    botAdded: (evt) => runJoinPrompt(evt).catch((err) => log.fail('join-loop', err, { chatId: evt.chatId })),
     message: async (msg) => {
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
@@ -466,6 +539,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   }
 
   await channel.connect();
+  if (callbackNonceStore) log.info('join-loop', 'listening', { profile: controls.profile });
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,

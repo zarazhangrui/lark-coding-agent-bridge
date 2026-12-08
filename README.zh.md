@@ -104,6 +104,12 @@ lark-channel-bridge restart --profile codex
 lark-channel-bridge status --profile codex
 ```
 
+### 机器人进群时执行提示词
+
+在飞书开放平台为应用开通 `im:chat.members:bot_access`，订阅「机器人进群」事件 `im.chat.member.bot.added_v1`。将提示词写入 `~/.lark-channel/profiles/<profile>/join-loop.md`。设置了 `LARK_CHANNEL_HOME` 时使用该目录下的 `profiles/<profile>/join-loop.md`。例如「读取当前群公告，用三句话整理项目目标并发到当前群」。执行此示例的机器人需要能读取公告并发送群消息。
+
+机器人新入群后，bridge 按该 profile 的群访问策略校验群和邀请人，再在该群的工作区和会话中执行一次，无需 @。相同事件重复投递会跳过，包括前一次运行被拒绝或失败的情况。每个机器人独立配置，修改文件后下次进群生效，清空或移除文件即可关闭。已加入的群不会补触发。
+
 ## 命令速查
 
 ### 宿主 CLI
