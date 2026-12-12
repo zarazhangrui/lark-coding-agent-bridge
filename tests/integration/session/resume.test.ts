@@ -51,6 +51,44 @@ describe('agent-aware run-flow resume', () => {
     });
   });
 
+  it('archives only the failed resume target and preserves a newer fallback and timeout', async () => {
+    const h = await createHarness('claude');
+    const run = await start(h);
+    if (!run.ok) throw new Error('expected initial run');
+    await collect(run.execution.subscribe());
+    const identity = {
+      scopeId: 'chat-1',
+      agentId: 'claude' as const,
+      cwdRealpath: run.cwdRealpath,
+      policyFingerprint: run.policy.policyFingerprint,
+    };
+    h.catalog.upsertActive({ ...identity, sessionId: 'stale' });
+    h.sessions.set('chat-1', 'newer', run.cwdRealpath);
+    h.sessions.setIdleTimeoutMinutes('chat-1', 20);
+
+    recordRunSessionEvent({
+      scopeId: 'chat-1',
+      sessions: h.sessions,
+      sessionCatalog: h.catalog,
+      capability: claudeCapability(h.profileConfig),
+      policy: run.policy,
+      event: {
+        type: 'error',
+        missingSessionId: 'stale',
+        message: 'No conversation found with session ID: stale',
+        terminationReason: 'failed',
+      },
+    });
+    await Promise.all([h.sessions.flush(), h.catalog.flush()]);
+    await Promise.all([h.sessions.load(), h.catalog.load()]);
+    expect(h.catalog.activeFor(identity)).toBeUndefined();
+    expect(h.sessions.getIdleTimeoutMinutes('chat-1')).toBe(20);
+    const next = await start(h);
+    if (!next.ok) throw new Error('expected second run');
+    expect(next.resumeFrom).toBe('newer');
+    await collect(next.execution.subscribe());
+  });
+
   it('falls back to legacy Claude sessions when the agent-aware catalog has no match', async () => {
     const h = await createHarness('claude');
     const cwdRealpath = await realpath(h.tmp.workspace);

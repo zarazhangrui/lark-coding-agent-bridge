@@ -24,7 +24,12 @@ export type AgentEvent =
       threadId?: string;
       terminationReason: 'normal' | 'interrupted' | 'timeout';
     }
-  | { type: 'error'; message: string; terminationReason: 'failed' | 'interrupted' | 'timeout' };
+  | {
+      type: 'error';
+      message: string;
+      terminationReason: 'failed' | 'interrupted' | 'timeout';
+      missingSessionId?: string;
+    };
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 

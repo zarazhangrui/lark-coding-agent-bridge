@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -143,7 +144,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
+      events: createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId),
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
@@ -190,6 +191,7 @@ async function* createEventStream(
   child: ClaudeChild,
   stderrChunks: Buffer[],
   getError: () => Error | null,
+  resumeId?: string,
 ): AsyncGenerator<AgentEvent> {
   // If fork itself failed synchronously, child.pid is undefined. The 'error'
   // event (ENOENT etc.) fires in the next tick, so also check getError().
@@ -201,6 +203,22 @@ async function* createEventStream(
       terminationReason: 'failed',
     };
     return;
+  }
+
+  // A failed --resume can still emit a result. Consumers stop at the first
+  // terminal event, so check stderr before yielding it as a successful run.
+  let initialized = false;
+  async function missingResumeError(): Promise<AgentEvent | undefined> {
+    if (!resumeId || initialized) return;
+    // The two pipes can drain in either order. Never block indefinitely on
+    // a subprocess that keeps stderr open after the result.
+    if (!child.stderr.closed) {
+      await once(child.stderr, 'close', { signal: AbortSignal.timeout(250) }).catch(() => {});
+    }
+    const message = `No conversation found with session ID: ${resumeId}`;
+    const lines = Buffer.concat(stderrChunks).toString('utf8').split('\n');
+    if (!lines.some((line) => line.trim() === message)) return;
+    return { type: 'error', terminationReason: 'failed', missingSessionId: resumeId, message };
   }
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -223,7 +241,14 @@ async function* createEventStream(
       } catch {
         continue;
       }
-      yield* translateEvent(parsed);
+      for (const event of translateEvent(parsed)) {
+        if (event.type === 'system') initialized = true;
+        if (event.type === 'done' && resumeId && !initialized) {
+          yield (await missingResumeError()) ?? event;
+          return;
+        }
+        yield event;
+      }
     }
   } finally {
     if (silentExitTimer) clearTimeout(silentExitTimer);
@@ -253,6 +278,11 @@ async function* createEventStream(
   });
 
   const runtimeError = getError();
+  const resumeError = await missingResumeError();
+  if (resumeError) {
+    yield resumeError;
+    return;
+  }
   if (exitCode !== 0 && exitCode !== null) {
     const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
     const detail = stderr ? `: ${stderr.slice(0, 500)}` : '';

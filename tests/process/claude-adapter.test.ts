@@ -126,6 +126,52 @@ describe('ClaudeAdapter process contract', () => {
     expect(record.argv[5]).toBe('bypassPermissions');
   });
 
+  it.each([
+    { lines: [], exitCode: 1 },
+    { lines: [{ type: 'result', subtype: 'error_during_execution' }], exitCode: 0 },
+  ])('reports a missing resume target before a terminal result (exit $exitCode)', async (outcome) => {
+    const fake = await createFakeClaude({
+      ...outcome,
+      stderr: 'No conversation found with session ID: sess-old',
+    });
+    cleanup.push(fake.dir);
+    const run = new ClaudeAdapter({ binary: fake.path }).run({
+      runId: 'run-missing-session',
+      prompt: 'continue',
+      cwd: fake.dir,
+      sessionId: 'sess-old',
+    });
+
+    expect(await collect(run.events)).toEqual([
+      expect.objectContaining({
+        type: 'error',
+        missingSessionId: 'sess-old',
+        terminationReason: 'failed',
+      }),
+    ]);
+  });
+
+  it.each([
+    { lines: [], id: 'sess-old-other' },
+    { lines: [{ type: 'system', subtype: 'init', session_id: 'sess-old' }], id: 'sess-old' },
+  ])('keeps a session on unrelated or post-init stderr ($id)', async ({ lines, id }) => {
+    const fake = await createFakeClaude({
+      lines,
+      stderr: `No conversation found with session ID: ${id}\n`,
+      exitCode: 1,
+    });
+    cleanup.push(fake.dir);
+    const run = new ClaudeAdapter({ binary: fake.path }).run({
+      runId: 'run-other-error',
+      prompt: 'continue',
+      cwd: fake.dir,
+      sessionId: 'sess-old',
+    });
+    const error = (await collect(run.events)).at(-1);
+    expect(error?.type).toBe('error');
+    expect(error).not.toHaveProperty('missingSessionId');
+  });
+
   it('includes stderr when the process exits non-zero', async () => {
     const fake = await createFakeClaude({
       lines: [{ type: 'assistant', message: { content: [{ type: 'text', text: 'before failure' }] } }],
