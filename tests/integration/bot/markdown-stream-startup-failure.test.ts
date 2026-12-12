@@ -82,6 +82,36 @@ afterEach(async () => {
 });
 
 describe('markdown stream startup failures', () => {
+  it('starts fresh on the next message when the resumed session no longer exists', async () => {
+    const h = await createHarness({
+      agentKind: 'claude',
+      events: [
+        [
+          {
+            type: 'error',
+            missingSessionId: 'stale',
+            message: 'No conversation found with session ID: stale',
+            terminationReason: 'failed',
+          },
+        ],
+        [{ type: 'done', terminationReason: 'normal' }],
+      ],
+    });
+    h.sessions.set('oc_dm', 'stale', await realpath(h.tmp.workspace));
+    h.sessions.setIdleTimeoutMinutes('oc_dm', 20);
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.channel.sent.length > 0);
+    expect(h.agent.runOptions[0]?.sessionId).toBe('stale');
+    expect(lastMarkdown(h.channel)).toContain('agent 失败');
+
+    await h.channel.handlers.message?.(message('om_second', 'second'));
+    await waitFor(() => h.agent.runOptions.length === 2);
+    expect(h.agent.runOptions[1]?.sessionId).toBeUndefined();
+    expect(h.sessions.getIdleTimeoutMinutes('oc_dm')).toBe(20);
+  });
+
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
     const h = await createHarness();
     await startTestBridge(h);

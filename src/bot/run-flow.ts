@@ -187,6 +187,28 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
 }
 
 export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
+  if (
+    input.event.type === 'error' &&
+    input.event.missingSessionId &&
+    input.capability.agentId === 'claude'
+  ) {
+    const { scopeId, sessions, sessionCatalog, policy } = input;
+    const { missingSessionId } = input.event;
+    const identity = {
+      scopeId,
+      agentId: input.capability.agentId,
+      cwdRealpath: policy.cwdRealpath,
+      policyFingerprint: policy.policyFingerprint,
+    };
+    // The catalog and legacy fallback can diverge. Never clear a newer session.
+    if (sessionCatalog?.activeFor(identity)?.sessionId === missingSessionId) {
+      sessionCatalog.archiveActive(identity);
+    }
+    if (sessions.resumeFor(scopeId, policy.cwdRealpath) === missingSessionId) {
+      sessions.clear(scopeId);
+    }
+    return;
+  }
   if (input.event.type !== 'system') return;
   if (input.capability.agentId === 'claude' && input.event.sessionId) {
     const cwdRealpath = input.event.cwd ?? input.policy.cwdRealpath;
