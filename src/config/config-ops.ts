@@ -1,3 +1,4 @@
+import type { ModelSelection } from '../agent/models';
 import { dirname } from 'node:path';
 import { resolveAppPaths } from './app-paths';
 import { setSecret } from './keystore';
@@ -7,7 +8,7 @@ import {
   saveRootConfig,
   withConfigFileLock,
 } from './profile-store';
-import { saveConfig } from './store';
+import { loadConfig, saveConfig } from './store';
 import { secretKeyForApp, type AppConfig, type AppPreferences } from './schema';
 import type { ProfileAccess, ProfileConfig, ProfileMode } from './profile-schema';
 import { applyLarkCliIdentityPolicy } from '../lark-cli/identity-policy';
@@ -153,6 +154,33 @@ export async function saveAccountConfig(
   state.cfg = runtimeProfileConfig(root, state.profile);
 }
 
+/** Merge a patch into a flat config while holding its file lock. */
+async function saveLegacyPreferences(state: MutableProfileState, patch: AppPreferences): Promise<void> {
+  const disk = await loadConfig(state.configPath);
+  const current = disk.accounts ? { ...disk, accounts: disk.accounts } : state.cfg;
+  const preferences = { ...current.preferences, ...patch };
+  const cfg = { ...current, preferences };
+  await saveConfig(cfg, state.configPath);
+  state.cfg = cfg;
+  const { access: _access, requireMentionInGroup: _mention, ...profilePreferences } = preferences;
+  state.profileConfig.preferences = profilePreferences;
+}
+
+/** A model picker must not overwrite unrelated config or reset the lark-cli identity. */
+export async function saveCodexDefaults(state: MutableProfileState, selection: ModelSelection): Promise<void> {
+  await withConfigFileLock(state.configPath, async () => {
+    const root = await loadRootConfig(state.configPath);
+    const profile = root ? root.profiles[state.profile] : state.profileConfig;
+    if (profile?.agentKind !== 'codex') throw new Error('Missing Codex profile');
+    const patch = { model: selection.model, reasoningEffort: selection.reasoningEffort };
+    if (!root) return saveLegacyPreferences(state, patch);
+    profile.preferences = { ...profile.preferences, ...patch };
+    await saveRootConfig(root, state.configPath);
+    state.profileConfig = profile;
+    state.cfg = runtimeProfileConfig(root, state.profile);
+  });
+}
+
 /**
  * Persist preferences + deployment mode + lark-cli identity + require-mention
  * under the config file lock, refreshing in-memory state. Stores the user's
@@ -179,11 +207,10 @@ export async function savePreferencesConfig(
   await withConfigFileLock(state.configPath, async () => {
     const root = await loadRootConfig(state.configPath);
     if (!root) {
-      state.cfg.preferences = preferences;
+      await saveLegacyPreferences(state, { ...preferences, requireMentionInGroup });
       state.profileConfig.larkCli = larkCli;
       state.profileConfig.mode = mode;
       if (meeting) state.profileConfig.meeting = meeting;
-      await saveConfig(state.cfg, state.configPath);
       return;
     }
 

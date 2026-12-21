@@ -37,6 +37,7 @@ import { toast } from "@/components/ui/sonner";
 
 export function ConfigView({ profile }: { profile: string }) {
   const [cfg, setCfg] = useState<ConfigData | null>(null);
+  const [savedModel, setSavedModel] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // chat_id → display name, for the allowed-chats list. Seeded from the bot's
@@ -47,6 +48,7 @@ export function ConfigView({ profile }: { profile: string }) {
     apiGet<ConfigData>(`/api/config?profile=${encodeURIComponent(profile)}`)
       .then((c) => {
         setCfg(c);
+        setSavedModel(c.model);
         setError(null);
       })
       .catch((e) => setError(String(e.message ?? e)));
@@ -78,7 +80,8 @@ export function ConfigView({ profile }: { profile: string }) {
       const next = await apiPost<ConfigData>(`/api/config?profile=${encodeURIComponent(profile)}`, {
         mode: cfg.mode,
         meeting: cfg.meeting,
-        model: cfg.model,
+        // A chat command may have changed the profile while this tab was open.
+        ...(cfg.agentKind !== "codex" || cfg.model !== savedModel ? { model: cfg.model } : {}),
         messageReply: cfg.messageReply,
         showToolCalls: cfg.showToolCalls,
         cotMessages: cfg.cotMessages,
@@ -88,6 +91,7 @@ export function ConfigView({ profile }: { profile: string }) {
         larkCliIdentity: cfg.larkCliIdentity,
       });
       setCfg(next);
+      setSavedModel(next.model);
       toast.success(next.live ? "已保存，立即生效" : "已保存，下次启动该 profile 生效");
     } catch (e) {
       toast.error(String((e as Error).message ?? e));

@@ -1,10 +1,19 @@
+import {
+  DEFAULT_MODEL,
+  normalizeModelSelection,
+  supportedModels,
+  type ModelCatalog,
+  type ModelSelection,
+} from '../agent/models';
+import { codexHome, currentSelection, deviceLabel, effectiveSelection, nextKey } from '../bot/codex-settings';
+import { getCodexStatus } from '../session/codex-status';
+import { handleModel, handleEffort } from './model';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -87,6 +96,8 @@ import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
 
 export interface Controls {
+  codexCatalog?: Pick<ModelCatalog, 'get' | 'peek'>;
+  nextCodexModels?: Map<string, ModelSelection>;
   profile: string;
   profileConfig: ProfileConfig;
   botOwnerId?: string;
@@ -176,6 +187,8 @@ const handlers: Record<string, Handler> = {
   '/help': handleHelp,
   '/account': handleAccount,
   '/config': handleConfig,
+  '/model': handleModel,
+  '/effort': handleEffort,
   '/stop': handleStop,
   '/timeout': handleTimeout,
   '/ps': handlePs,
@@ -196,6 +209,8 @@ const handlers: Record<string, Handler> = {
 const ADMIN_COMMANDS = new Set([
   '/account',
   '/config',
+  '/model',
+  '/effort',
   '/ps',
   '/exit',
   '/reconnect',
@@ -331,6 +346,7 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
     return handleNewChat(rawName, ctx);
   }
 
+  ctx.controls.nextCodexModels?.delete(nextKey(ctx.scope, ctx.msg.senderId));
   const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     ctx.sessionCatalog.archiveActive({
@@ -817,9 +833,26 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
       : undefined;
+  const settings = isCodex
+    ? currentSelection(ctx.controls, ctx.workspaces, ctx.scope, ctx.msg.senderId)
+    : undefined;
+  const catalog = isCodex
+    ? ctx.controls.codexCatalog?.peek(cwd) ?? await ctx.controls.codexCatalog?.get(false, cwd)
+    : undefined;
+  const choice = settings && effectiveSelection(settings.selection, catalog);
   const card = statusCard({
     profileName: ctx.controls.profile,
-    cwd,
+    cwd: isCodex && cwd === commandProfilePaths(ctx).defaultWorkspaceDir ? '默认工作区' : cwd,
+    codex: settings && choice ? {
+      device: deviceLabel(ctx.controls),
+      model: choice.model,
+      reasoningEffort: choice.reasoningEffort,
+      scopeLabel: settings.source,
+      stale: catalog?.stale,
+      last: catalogEntry?.threadId
+        ? await getCodexStatus({ threadId: catalogEntry.threadId, codexHome: codexHome(ctx.controls) })
+        : undefined,
+    } : undefined,
     sessionId: isCodex ? catalogEntry?.threadId : sess?.sessionId,
     emptySessionText: isCodex ? '(未建立)' : undefined,
     sessionStale: !isCodex && Boolean(cwd && sess && sess.cwd !== cwd),
@@ -1332,7 +1365,7 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
 }
 
 async function handleHelp(_args: string, ctx: CommandContext): Promise<void> {
-  const card = helpCard(ctx.agent.displayName);
+  const card = helpCard(ctx.agent.displayName, ctx.controls.profileConfig.agentKind === 'codex');
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }
 
@@ -1721,6 +1754,8 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function showConfigForm(ctx: CommandContext): Promise<void> {
+  // The summary uses saved preferences. Only the separate picker needs the list.
+  void ctx.controls.codexCatalog?.get().catch(() => {});
   await Promise.all([
     ctx.controls.refreshOwner(ctx.channel).catch(() => {}),
     fetchKnownChats(ctx.channel)
@@ -1738,6 +1773,8 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   const sidecar = await readUiSidecar(commandProfilePaths(ctx).hostUiFile).catch(() => undefined);
   const consoleUrl = sidecar && isAlive(sidecar.pid) ? sidecar.url : undefined;
   const card = configFormCard({
+    device: deviceLabel(ctx.controls),
+    reasoningEffort: ctx.controls.profileConfig.preferences.reasoningEffort,
     agentKind: ctx.controls.profileConfig.agentKind,
     mode: ctx.controls.profileConfig.mode,
     model: normalizeModelSelection(
@@ -1798,16 +1835,11 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       : getMessageReplyMode(ctx.controls.cfg);
   const rawTools = String(fv.show_tool_calls ?? '').trim();
   const showToolCalls = rawTools !== 'hide';
-  // Parse the model picker. Unexpected / empty values keep the current
-  // selection. Store `undefined` for the "default" sentinel to keep config
-  // tidy (resolveModelArg treats both the same way).
+  // Only Claude edits the model here. A Codex picker may save a new model
+  // while the general form is waiting for the identity policy or file lock.
   const agentKind = ctx.controls.profileConfig.agentKind;
   const rawModel = String(fv.model ?? '').trim();
-  const modelValid = rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel);
-  const modelSelection = modelValid
-    ? rawModel
-    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
-  const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
+  const modelValid = agentKind === 'claude' && supportedModels(agentKind).some((m) => m.value === rawModel);
   const rawCotMessages = String(fv.cot_messages ?? '').trim();
   const cotMessages =
     rawCotMessages === 'brief'
@@ -1885,8 +1917,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     };
 
     const nextPreferences: AppPreferences = {
-      ...(ctx.controls.cfg.preferences ?? {}),
-      model,
+      ...(modelValid ? { model: rawModel === DEFAULT_MODEL ? undefined : rawModel } : {}),
       messageReply,
       // Mark the messageReply value as living in the new (post-0.1.27)
       // semantic — `text` now means real plain text, not the lightweight
@@ -1954,9 +1985,11 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       ctx,
       formMsgId,
       configSavedCard({
+        device: deviceLabel(ctx.controls),
+        reasoningEffort: ctx.controls.profileConfig.preferences.reasoningEffort,
         agentKind,
         mode,
-        model: modelSelection,
+        model: normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model),
         messageReply,
         showToolCalls,
         cotMessages,

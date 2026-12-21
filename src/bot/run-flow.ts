@@ -1,5 +1,5 @@
+import { type ModelSelection, resolveModelArg } from '../agent/models';
 import type { AgentCapability } from '../agent/capability';
-import { resolveModelArg } from '../agent/models';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -29,6 +29,7 @@ export interface StartRunFlowInput {
   access: AccessDecision;
   capability: AgentCapability;
   profileConfig: ProfileConfig;
+  codexSelection?: ModelSelection;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
@@ -137,6 +138,10 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     }
   }
 
+  const { agentKind, preferences } = input.profileConfig;
+  const selection: ModelSelection = agentKind === 'codex'
+    ? input.codexSelection ?? input.workspaces.codexSelectionFor(input.scopeId) ?? preferences
+    : { model: preferences.model };
   let execution: RunExecution;
   try {
     execution = await input.executor.submit({
@@ -144,10 +149,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       policy,
       sessionId,
       threadId,
-      model: resolveModelArg(
-        input.profileConfig.agentKind,
-        input.profileConfig.preferences.model,
-      ),
+      model: resolveModelArg(agentKind, selection.model),
+      reasoningEffort: selection.reasoningEffort,
       images:
         input.capability.agentId === 'codex'
           ? policy.attachments

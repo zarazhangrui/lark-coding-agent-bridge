@@ -1,3 +1,4 @@
+import { currentSelection, effectiveSelection } from './codex-settings';
 import type {
   LarkChannel,
   LarkChannelOptions,
@@ -506,9 +507,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     forceReconnect: () => controls.restart(),
   });
 
+  const catalog = agent.createModelCatalog?.(controls.profileConfig.workspaces.default ?? process.cwd());
+  controls.codexCatalog = catalog;
+  catalog?.start();
+
   return {
     channel,
     disconnect: async () => {
+      catalog?.stop();
       activeRuns.pauseNewRuns('bridge-disconnect');
       ownerRefresh.stop();
       knownChatsRefresh.stop();
@@ -778,7 +784,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     controls,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
+    // A picker can take an RPC round trip. Don't discard messages queued
+    // while opening it, refreshing the catalog, or changing an effort.
+    const preserve = /^\/(model|effort|status)(?:\s|$)/.test(emsg.content.trim());
+    const dropped = preserve ? [] : pending.cancel(scope);
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }
@@ -901,12 +910,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // changed. `requestedModel` (the `--model` value, or undefined for default)
   // is reused below to log requested-vs-actual against the init event.
   const agentKind = controls.profileConfig.agentKind;
-  const modelPref = controls.profileConfig.preferences.model;
+  const settings = agentKind === 'codex'
+    ? currentSelection(controls, workspaces, scope, firstMsg.senderId)
+    : undefined;
+  const catalog = settings && await controls.codexCatalog?.get(false, workspaces.cwdFor(scope));
+  const codexSelection = settings && effectiveSelection(settings.selection, catalog);
+  const modelPref = codexSelection ? codexSelection.model : controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref);
   const requestedModel = resolveModelArg(agentKind, modelPref);
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
-  lastRunModelByScope.set(scope, modelSelection);
   const extraInstructions = modelSwitched
     ? [
         `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
@@ -960,6 +973,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       ? codexCapability(controls.profileConfig)
       : claudeCapability(controls.profileConfig);
   const flow = await startRunFlow({
+    codexSelection,
     scopeId: scope,
     scope: scopeContext,
     prompt,
@@ -991,6 +1005,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     return;
   }
 
+  // A rejected task did not consume its override. Preserve any newer choice
+  // made by the sender while the task waited for a pool slot.
+  if (settings?.once && controls.nextCodexModels?.get(settings.key) === settings.once) {
+    controls.nextCodexModels.delete(settings.key);
+  }
+  lastRunModelByScope.set(scope, modelSelection);
   const { execution, cwdRealpath: cwd } = flow;
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
   const handle = execution.handle;

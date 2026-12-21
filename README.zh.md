@@ -144,8 +144,9 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/ws use <name>` | 切换到命名工作空间 |
 | `/ws remove <name>` | 删除命名工作空间 |
 | `/resume` | 恢复同 agent、工作目录、权限模式兼容的历史会话 |
-| `/status` | 查看 profile、agent、工作目录、会话、lark-cli 身份和运行状态 |
-| `/config` | 调整展示偏好、访问控制和 lark-cli 身份策略 |
+| `/status` | 查看会话、工作目录、执行权限、lark-cli 身份和运行状态 |
+| `/config` | 调整展示偏好、访问控制、lark-cli 身份策略和机器人的 Codex 默认模型与推理强度 |
+| `/model`、`/effort` | 为当前聊天或话题选择 Codex 模型和推理强度 |
 | `/invite user @某人` | 允许用户私聊使用 bot |
 | `/invite admin @某人` | 添加访问控制管理员 |
 | `/invite group` | 允许当前群使用 bot |
@@ -153,13 +154,25 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/remove user @某人`, `/remove admin @某人`, `/remove group` | 移除访问控制条目 |
 | `/stop` | 停止当前 run，也可点卡片停止按钮 |
 | `/timeout [N\|off\|default]` | 设置或清除当前会话的 idle watchdog |
-| `/ps` | 列出本机 bridge 进程 |
+| `/ps` | 列出机器人执行设备上的 bridge 进程 |
 | `/exit <id\|#>` | 停止指定 bridge 进程 |
 | `/reconnect` | 强制 WebSocket 重连 |
 | `/doctor [描述]` | 执行低敏诊断 |
 | `/help` | 帮助卡片 |
 
 私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
+
+### Codex 模型设置
+
+创建者和管理员可以在 `/config` 设置机器人默认值。发送 `/model` 选定模型后，卡片会列出该模型支持的推理强度。也可直接发送 `/model <id> [effort]`。选择只对当前私聊、群聊或单个话题生效，`/new` 后仍会保留。
+
+- `/model once [id] [effort]` 仅用于你在这里发起的下一次任务，优先于当前会话和机器人设置。省略参数可打开选择卡片。发送 `/model once inherit`、`/new` 或重启 bridge 可清除未使用的单次设置。
+- `/model inherit` 恢复跟随机器人设置。`/model default` 直接跟随 Codex CLI 默认值，即使机器人另设了默认模型。
+- `/effort [level|default]` 可打开推理强度选择卡片、指定档位或恢复当前模型的默认强度。
+
+bridge 启动时及之后每小时都会向执行设备上的 Codex App Server 请求 `model/list`。可用模型和档位取决于 CLI、账号及模型提供方。打开设置卡片时会检查缓存，刷新失败时优先沿用上次匹配的列表。发送 `/model refresh` 可立即重试。启用 `codex.ignoreUserConfig` 会关闭自动发现。
+
+`/status` 显示执行设备和下一次任务的设置。若 Codex 会话记录中有数据，卡片还会显示最近一次的上下文用量，以及与当前设置不同的实际模型和推理强度。设备名默认由 profile 名和操作系统组成，也可在对应 profile 的 `preferences.deviceLabel` 中指定简称。
 
 ## 回复展示与 COT
 
@@ -175,7 +188,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 每个 profile 都使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。
 
-默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。owner/admin 可以在 `/config` 查看或切换这个策略；`/status` 会用 `lark-cli: app` 或 `lark-cli: user-ready` 展示当前摘要。
+默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。创建者和管理员可以在 `/config` 查看或切换这个策略。发送 `/status` 可以查看当前身份。
 
 ## 工作目录
 

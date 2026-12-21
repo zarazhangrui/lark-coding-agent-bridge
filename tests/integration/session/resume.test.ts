@@ -95,6 +95,52 @@ describe('agent-aware run-flow resume', () => {
     });
   });
 
+  it('keeps model and effort together across profile, conversation and one-off runs', async () => {
+    const h = await createHarness('codex');
+    h.profileConfig.preferences = { model: 'gpt-5', reasoningEffort: 'high' };
+    const chat = { model: 'future-model', reasoningEffort: 'extended' };
+    h.workspaces.setCodexSelection('chat-1', chat);
+    const first = await start(h);
+    if (!first.ok) throw new Error('expected initial run');
+    await collect(first.execution.subscribe());
+    expect(h.agent.runOptions[0]).toMatchObject(chat);
+    recordRunSessionEvent({
+      scopeId: 'chat-1',
+      sessions: h.sessions,
+      sessionCatalog: h.catalog,
+      capability: codexCapability(h.profileConfig),
+      policy: first.policy,
+      event: { type: 'system', threadId: 'thread-1' },
+    });
+
+    for (const [override, expected] of [
+      [{ model: 'gpt-5' }, { model: 'gpt-5', reasoningEffort: undefined }],
+      [{}, { model: undefined, reasoningEffort: undefined }],
+      [undefined, chat],
+    ] as const) {
+      const run = await start(h, override);
+      if (!run.ok) throw new Error('expected resumed run');
+      await collect(run.execution.subscribe());
+      expect(h.agent.runOptions.at(-1)).toMatchObject({ threadId: 'thread-1', ...expected });
+    }
+
+    h.workspaces.setCodexSelection('chat-1', undefined);
+    const reset = await start(h);
+    if (!reset.ok) throw new Error('expected inherited run');
+    await collect(reset.execution.subscribe());
+    expect(h.agent.runOptions.at(-1)).toMatchObject(h.profileConfig.preferences);
+  });
+
+  it('does not apply Codex overrides to Claude', async () => {
+    const h = await createHarness('claude');
+    h.profileConfig.preferences = { model: 'claude-opus-4-8' };
+    h.workspaces.setCodexSelection('chat-1', { model: 'future-model', reasoningEffort: 'high' });
+    const run = await start(h, { model: 'another-model', reasoningEffort: 'extended' });
+    if (!run.ok) throw new Error('expected Claude run');
+    await collect(run.execution.subscribe());
+    expect(h.agent.runOptions[0]).toMatchObject({ model: 'claude-opus-4-8', reasoningEffort: undefined });
+  });
+
   it('does not resume when the policy fingerprint changes', async () => {
     const h = await createHarness('claude');
     const first = await start(h);
@@ -237,7 +283,10 @@ async function collect(events: AsyncIterable<unknown>): Promise<void> {
   }
 }
 
-async function start(h: Awaited<ReturnType<typeof createHarness>>) {
+async function start(
+  h: Awaited<ReturnType<typeof createHarness>>,
+  codexSelection?: StartRunFlowInput['codexSelection'],
+) {
   const input = {
     scopeId: 'chat-1',
     scope: { source: 'im', chatId: 'chat-1', actorId: 'ou_user' },
@@ -249,6 +298,7 @@ async function start(h: Awaited<ReturnType<typeof createHarness>>) {
         ? codexCapability(h.profileConfig)
         : claudeCapability(h.profileConfig),
     profileConfig: h.profileConfig,
+    codexSelection,
     sessions: h.sessions,
     sessionCatalog: h.catalog,
     workspaces: h.workspaces,

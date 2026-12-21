@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import type { ModelSelection } from '../agent/models';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -6,6 +7,8 @@ import { writeFileAtomic } from '../platform/atomic-write';
 interface WorkspaceData {
   chats: Record<string, { cwd: string }>;
   named: Record<string, string>;
+  /** A chat or topic can select a model without pinning a working directory. */
+  codexSelections?: Record<string, ModelSelection>;
 }
 
 export class WorkspaceStore {
@@ -24,6 +27,7 @@ export class WorkspaceStore {
       this.data = {
         chats: parsed.chats ?? {},
         named: parsed.named ?? {},
+        codexSelections: parsed.codexSelections,
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
@@ -33,6 +37,22 @@ export class WorkspaceStore {
 
   cwdFor(chatId: string): string | undefined {
     return this.data.chats[chatId]?.cwd;
+  }
+
+  codexSelectionFor(scope: string): ModelSelection | undefined {
+    const selection = this.data.codexSelections?.[scope];
+    return selection && { ...selection };
+  }
+
+  setCodexSelection(scope: string, selection: ModelSelection | undefined): void {
+    if (selection) {
+      this.data.codexSelections ??= {};
+      this.data.codexSelections[scope] = { ...selection };
+    } else {
+      if (!this.data.codexSelections?.[scope]) return;
+      delete this.data.codexSelections[scope];
+    }
+    this.schedulePersist();
   }
 
   setCwd(chatId: string, cwd: string): void {

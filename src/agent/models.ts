@@ -1,9 +1,8 @@
 import type { AgentKind } from '../config/profile-schema';
 
 /**
- * Sentinel selection meaning "don't pass `--model`; let the agent CLI /
- * account decide". Kept as a real option value (rather than empty string)
- * because Feishu's `select_static` requires `initial_option` to match one of
+ * Sentinel selection meaning "follow the CLI or account default".
+ * Use a nonempty value because Feishu's `select_static` requires `initial_option` to match one of
  * the option `value`s exactly and rejects an empty string.
  */
 export const DEFAULT_MODEL = 'default';
@@ -11,11 +10,41 @@ export const DEFAULT_MODEL = 'default';
 export interface ModelOption {
   /**
    * Stored in `preferences.model` and forwarded to the agent's `--model`
-   * flag. `DEFAULT_MODEL` is special-cased to omit the flag entirely.
+   * flag. Codex can resolve the default explicitly when resuming a thread.
    */
   value: string;
   /** Human-facing label shown in the `/config` picker. */
   label: string;
+}
+
+/**
+ * Model and effort are selected as a pair. An empty selection delegates both
+ * to Codex instead of inheriting fields from a lower-priority selection.
+ */
+export interface ModelSelection {
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export interface CatalogModel extends ModelOption {
+  efforts: string[];
+  defaultEffort?: string;
+  isDefault?: boolean;
+}
+
+export interface ModelCatalogSnapshot {
+  models: CatalogModel[];
+  defaultModel?: string;
+  defaultEffort?: string;
+  stale?: boolean;
+  updatedAt?: number;
+}
+
+export interface ModelCatalog {
+  start(): void;
+  stop(): void;
+  get(force?: boolean, cwd?: string): Promise<ModelCatalogSnapshot>;
+  peek(cwd?: string): ModelCatalogSnapshot | undefined;
 }
 
 /**
@@ -35,44 +64,33 @@ const CLAUDE_MODELS: ModelOption[] = [
   { value: 'opusplan', label: 'Opus Plan（规划用 Opus，执行用 Sonnet）' },
 ];
 
-/** Codex CLI models. Forwarded to `codex exec --model`. */
-const CODEX_MODELS: ModelOption[] = [
-  { value: DEFAULT_MODEL, label: '跟随默认（不指定）' },
-  { value: 'gpt-5-codex', label: 'GPT-5 Codex' },
-  { value: 'gpt-5', label: 'GPT-5' },
-  { value: 'o3', label: 'o3' },
-];
-
-/** The model picker options for a profile's agent kind. */
-export function supportedModels(agentKind: AgentKind): ModelOption[] {
-  return agentKind === 'codex' ? CODEX_MODELS : CLAUDE_MODELS;
+/** Codex options belong to the active profile's catalog, never a process-global list. */
+export function supportedModels(agentKind: AgentKind, discovered: ModelOption[] = []): ModelOption[] {
+  return agentKind === 'codex'
+    ? [{ value: DEFAULT_MODEL, label: '跟随 Codex 默认' }, ...discovered]
+    : CLAUDE_MODELS;
 }
 
-/** True when the selection means "use the agent default" (no `--model`). */
+/** True when the selection means "use the agent default". */
 export function isDefaultModel(value: string | undefined): boolean {
   return !value || value === DEFAULT_MODEL;
 }
 
-/**
- * Coerce a stored model preference into a value guaranteed to be one of the
- * current agent's picker options — Feishu's `select_static` requires
- * `initial_option` to match an option value exactly. Unknown / cross-agent
- * values (e.g. a Claude alias left over after switching a profile to Codex)
- * fall back to {@link DEFAULT_MODEL}.
- */
+/** A saved provider id must survive offline startup. New picks are validated
+ * against model/list in the command handler, not against a bundled list. */
 export function normalizeModelSelection(
   agentKind: AgentKind,
   value: string | undefined,
 ): string {
-  if (isDefaultModel(value)) return DEFAULT_MODEL;
-  return supportedModels(agentKind).some((m) => m.value === value)
-    ? (value as string)
-    : DEFAULT_MODEL;
+  if (!value || isDefaultModel(value)) return DEFAULT_MODEL;
+  const claude = CLAUDE_MODELS.some((m) => m.value === value);
+  if (agentKind === 'claude') return claude ? value : DEFAULT_MODEL;
+  return !claude && !/^-|[\s\x00-\x1f]/.test(value) ? value : DEFAULT_MODEL;
 }
 
 /**
  * Resolve the concrete model string to hand the agent, or `undefined` to omit
- * the `--model` flag. Cross-agent / unknown values are treated as "default".
+ * the `--model` flag.
  */
 export function resolveModelArg(
   agentKind: AgentKind,

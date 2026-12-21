@@ -1,3 +1,4 @@
+import { type ModelCatalog, DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { LarkChannel } from '@larksuite/channel';
 import { fetchKnownChats } from '../bot/lark-info';
 import {
@@ -41,7 +42,6 @@ import {
   type ProfileAccess,
   type ProfileMode,
 } from '../config/profile-schema';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import type { UiRuntime } from './types';
@@ -76,6 +76,18 @@ export interface ConfigView {
   live: boolean;
 }
 
+/** Offline profiles and profiles still refreshing may lack the saved model. */
+function modelPicker(state: MutableProfileState & { codexCatalog?: Pick<ModelCatalog, 'peek'> }) {
+  const agentKind = state.profileConfig.agentKind;
+  const model = normalizeModelSelection(agentKind, state.cfg.preferences?.model);
+  const discovered = agentKind === 'codex' ? state.codexCatalog?.peek()?.models : undefined;
+  const models = supportedModels(agentKind, discovered);
+  if (agentKind === 'codex' && !models.some((option) => option.value === model)) {
+    return { model, models: [...models, { value: model, label: model }] };
+  }
+  return { model, models };
+}
+
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
   const ms = getRunIdleTimeoutMs(state.cfg);
@@ -83,8 +95,7 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     profile: state.profile,
     agentKind,
     mode: state.profileConfig.mode,
-    model: normalizeModelSelection(agentKind, state.cfg.preferences?.model),
-    models: supportedModels(agentKind),
+    ...modelPicker(state),
     messageReply: getMessageReplyMode(state.cfg),
     showToolCalls: getShowToolCalls(state.cfg),
     cotMessages: getCotMessages(state.cfg),
@@ -213,11 +224,8 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       : state.profileConfig.larkCli.identityPreset;
 
   const rawModel = typeof fv.model === 'string' ? fv.model : '';
-  const modelValid = rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel);
-  const modelSelection = modelValid
-    ? rawModel
-    : normalizeModelSelection(agentKind, state.cfg.preferences?.model);
-  const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
+  const { model: currentModel, models } = modelPicker(state);
+  const changeModel = rawModel !== currentModel && models.some((m) => m.value === rawModel);
 
   const messageReply: MessageReplyMode =
     fv.messageReply === 'markdown' || fv.messageReply === 'text' || fv.messageReply === 'card'
@@ -264,8 +272,9 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
     previousEffectiveIdentity,
     identityChanged: nextEffectiveIdentity !== previousEffectiveIdentity,
     nextPreferences: {
-      ...(state.cfg.preferences ?? {}),
-      model,
+      // Merge under the file lock so an unrelated save cannot undo a chat picker change.
+      ...(changeModel ? { model: rawModel === DEFAULT_MODEL ? undefined : rawModel } : {}),
+      ...(agentKind === 'codex' && changeModel ? { reasoningEffort: undefined } : {}),
       messageReply,
       messageReplyMigrated: true,
       showToolCalls,

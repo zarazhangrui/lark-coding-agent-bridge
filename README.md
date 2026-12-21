@@ -144,8 +144,9 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/ws use <name>` | Switch to a named workspace |
 | `/ws remove <name>` | Delete a named workspace |
 | `/resume` | Resume compatible history for the same agent, working directory, and permission mode |
-| `/status` | Show profile, agent, working directory, session, lark-cli identity, and run state |
-| `/config` | Adjust presentation preferences, access settings, and lark-cli identity policy |
+| `/status` | Show the session, working directory, permissions, lark-cli identity, and run state |
+| `/config` | Adjust display, access, lark-cli identity, and the bot's default Codex model and reasoning effort |
+| `/model`, `/effort` | Choose a Codex model and reasoning effort for this chat or topic |
 | `/invite user @name` | Allow a user to use the bot in DMs |
 | `/invite admin @name` | Add an access-control admin |
 | `/invite group` | Allow the current group to use the bot |
@@ -153,13 +154,25 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/remove user @name`, `/remove admin @name`, `/remove group` | Remove access entries |
 | `/stop` | Stop the current run, including the card stop button |
 | `/timeout [N\|off\|default]` | Set or clear the current session idle watchdog |
-| `/ps` | List local bridge processes |
+| `/ps` | List bridge processes on the device running the bot |
 | `/exit <id\|#>` | Stop a bridge process |
 | `/reconnect` | Force a WebSocket reconnect |
 | `/doctor [description]` | Run low-sensitive diagnostics |
 | `/help` | Help card |
 
 DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
+
+### Codex model settings
+
+Owners and admins can set the bot's defaults in `/config`. Use `/model` to pick a model and one of its supported reasoning levels, or send `/model <id> [effort]`. The selection applies to the current DM, group, or individual topic and survives `/new`.
+
+- `/model once [id] [effort]` overrides chat and bot settings for your next task here. Omit the arguments to use the picker. `/model once inherit`, `/new`, or a restart clears your pending choice.
+- `/model inherit` restores the bot's settings. `/model default` follows the Codex CLI defaults even if the bot has its own settings.
+- `/effort [level|default]` opens the effort picker, sets a level, or restores the default for the selected model.
+
+The bridge queries the execution device's Codex app server (`model/list`) at startup and hourly. The available models and levels depend on the CLI, account, and provider. The pickers check the cache when opened. If discovery fails, the bridge uses the last matching list when available. Use `/model refresh` to retry immediately. Setting `codex.ignoreUserConfig` to `true` disables discovery.
+
+`/status` shows the execution device and the settings for the next task. When Codex session metadata is available, the card also shows the latest context usage and any differences from the last run. Set the optional `preferences.deviceLabel` in the profile to give the device a short name. It defaults to the profile name and operating system.
 
 ## Reply Display and COT
 
@@ -175,7 +188,7 @@ When COT is enabled, the bridge splits the process view and final answer into tw
 
 Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.
 
-The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owner/admin users can inspect or change this policy in `/config`; `/status` shows the current summary as `lark-cli: app` or `lark-cli: user-ready`.
+The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owners and admins can inspect or change this policy in `/config`. Use `/status` to check the current identity.
 
 ## Working directories
 

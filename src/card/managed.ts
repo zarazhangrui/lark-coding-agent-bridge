@@ -5,6 +5,7 @@ interface ManagedEntry {
   kind: 'card-id' | 'raw-card';
   cardId?: string;
   sequence: number;
+  scope?: string;
 }
 
 // Module-local because state is per-process. Lost on restart, which is fine —
@@ -30,7 +31,7 @@ export async function sendManagedCard(
   channel: LarkChannel,
   recipientId: string,
   card: object,
-  opts: { replyTo?: string; replyInThread?: boolean } = {},
+  opts: { replyTo?: string; replyInThread?: boolean; scope?: string } = {},
 ): Promise<ManagedCardSendResult> {
   const { cardId } = await channel.createCard(card);
   const sendOpts = opts.replyTo
@@ -46,10 +47,10 @@ export async function sendManagedCard(
       replyInThread: opts.replyInThread === true,
     });
     ({ messageId } = await channel.send(recipientId, { card }, sendOpts));
-    byMessageId.set(messageId, { kind: 'raw-card', sequence: 0 });
+    byMessageId.set(messageId, { kind: 'raw-card', sequence: 0, scope: opts.scope });
     return { messageId, cardId };
   }
-  byMessageId.set(messageId, { kind: 'card-id', cardId, sequence: 0 });
+  byMessageId.set(messageId, { kind: 'card-id', cardId, sequence: 0, scope: opts.scope });
   return { messageId, cardId };
 }
 
@@ -84,6 +85,11 @@ export async function updateManagedCard(
     });
     throw err;
   }
+}
+
+/** Scope at creation time, for forms whose writes must never cross topics. */
+export function managedScope(messageId: string): string | undefined {
+  return byMessageId.get(messageId)?.scope;
 }
 
 /** True iff we have the card_id mapping for this messageId. */
