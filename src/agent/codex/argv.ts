@@ -1,14 +1,13 @@
+import { DEFAULT_MODEL, type ModelSelection } from '../models';
 import type { SandboxMode } from '../../config/profile-schema';
 
-export interface BuildCodexArgsInput {
+export interface BuildCodexArgsInput extends ModelSelection {
   cwd: string;
   sandbox: SandboxMode;
   threadId?: string;
   images?: readonly string[];
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
-  /** Forwarded to `codex exec --model`. Omitted uses the Codex default. */
-  model?: string;
 }
 
 export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
@@ -23,7 +22,10 @@ export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
   const globalFlags = [
     '--sandbox',
     input.sandbox,
-    ...(input.model ? ['--model', input.model] : []),
+    ...(input.model && input.model !== DEFAULT_MODEL ? ['--model', input.model] : []),
+    ...(input.reasoningEffort && input.reasoningEffort !== 'default'
+      ? ['-c', `model_reasoning_effort=${JSON.stringify(input.reasoningEffort)}`]
+      : []),
     '-c',
     'approval_policy="never"',
     '-c',

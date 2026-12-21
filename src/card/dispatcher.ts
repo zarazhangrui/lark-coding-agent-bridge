@@ -146,7 +146,11 @@ async function resolveScope(
 ): Promise<{ scope: string; threadId: string | undefined; mode: 'p2p' | 'group' | 'topic' }> {
   const chatId = deps.evt.chatId;
   const mode = await deps.chatModeCache.resolve(deps.channel, chatId);
-  if (mode !== 'topic') {
+  // A converted topic group can still report group mode. Mirror IM intake
+  // for the model picker (including entry via /status and /help).
+  const cmd = (deps.evt.action.value as { cmd?: unknown })?.cmd;
+  const modelAction = typeof cmd === 'string' && cmd.split('.')[0] === 'model';
+  if (mode !== 'topic' && !(mode === 'group' && modelAction)) {
     return { scope: chatId, threadId: undefined, mode };
   }
   // Topic group — need the carrier message's thread_id to compose scope.
@@ -157,7 +161,7 @@ async function resolveScope(
     // scope than fail the click silently.
     return { scope: chatId, threadId: undefined, mode };
   }
-  return { scope: `${chatId}:${threadId}`, threadId, mode };
+  return { scope: `${chatId}:${threadId}`, threadId, mode: 'topic' };
 }
 
 function forwardToAgent(

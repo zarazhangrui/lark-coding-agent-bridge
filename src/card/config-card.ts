@@ -1,4 +1,5 @@
 import { modelLabel, supportedModels } from '../agent/models';
+import { codexSelectionLabel } from './model-card';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
 import type { CotMessagesMode, MessageReplyMode } from '../config/schema';
@@ -8,8 +9,10 @@ export interface ConfigFormOpts {
   agentKind: AgentKind;
   /** Deployment mode: 'personal' (default) or 'team'. */
   mode: ProfileMode;
-  /** Current model selection (a value from {@link supportedModels}). */
+  /** Defaults used for chats without an override. */
   model: string;
+  reasoningEffort?: string;
+  device?: string;
   messageReply: MessageReplyMode;
   showToolCalls: boolean;
   cotMessages: CotMessagesMode;
@@ -65,6 +68,7 @@ function chatList(chatIds: string[], knownChats: KnownChat[]): string {
 /** Form card for `/config`. */
 export function configFormCard(opts: ConfigFormOpts): object {
   const teamMode = opts.mode === 'team';
+  const device = opts.device || '执行设备';
   const teamOverrideNote =
     '\n\n_⚠️ 团队版已开启：本项被覆盖 —— 身份强制为「只允许应用身份」、访问控制不生效。切回个人版后恢复。_';
   const accessElements: object[] = [
@@ -105,7 +109,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
       content:
         `**管理员**（共 ${opts.admins.length} 人）\n` +
         `${atMentionLine(opts.admins)}\n\n` +
-        '_可以跑敏感命令：`/account` `/config` `/exit` `/reconnect` `/doctor` `/cd` `/ws` `/invite` `/remove`。管理员也自动获得私聊权限，并可在未白名单群里管理访问控制。_\n\n' +
+        '_可以跑敏感命令：`/account` `/config` '+ (opts.agentKind === 'codex' ? '`/model` `/effort` ' : '') + '`/exit` `/reconnect` `/doctor` `/cd` `/ws` `/invite` `/remove`。管理员也自动获得私聊权限，并可在未白名单群里管理访问控制。_\n\n' +
         '_加 / 删：_ `/invite admin @某人`  `/remove admin @某人`',
     },
   ];
@@ -126,12 +130,26 @@ export function configFormCard(opts: ConfigFormOpts): object {
               {
                 tag: 'markdown',
                 content:
-                  `🖥️ **Web 控制台**（本机 127.0.0.1，可管理所有 profile 的启动/停止与配置）\n` +
+                  `🖥️ **Web 控制台**（仅可在${device}上打开）\n` +
                   `[${opts.consoleUrl}](${opts.consoleUrl})`,
               },
             ]
           : []),
         { tag: 'hr' },
+        ...(opts.agentKind === 'codex'
+          ? [
+              {
+                tag: 'markdown',
+                content: `**${device} · 机器人默认设置**\n${codexSelectionLabel(opts)}`,
+              },
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: '设置默认模型与推理强度' },
+                behaviors: [{ type: 'callback', value: { cmd: 'model.open', arg: 'profile' } }],
+              },
+              { tag: 'hr' },
+            ]
+          : []),
         {
           tag: 'form',
           name: 'config_form',
@@ -153,41 +171,38 @@ export function configFormCard(opts: ConfigFormOpts): object {
               ],
             },
             { tag: 'hr' },
-            {
-              tag: 'markdown',
-              content:
-                '**模型**\n' +
-                '_底层 agent 运行使用的模型_\n' +
-                '_「跟随默认」= 不指定,由 CLI/账号决定_',
-            },
-            {
-              tag: 'select_static',
-              name: 'model',
-              initial_option: opts.model,
-              options: supportedModels(opts.agentKind).map((m) => ({
-                text: { tag: 'plain_text', content: m.label },
-                value: m.value,
-              })),
-            },
-            { tag: 'hr' },
+            ...(opts.agentKind === 'claude'
+              ? [
+                  {
+                    tag: 'markdown',
+                    content: '**模型**\n_「跟随默认」由 CLI 或账号决定。_',
+                  },
+                  {
+                    tag: 'select_static',
+                    name: 'model',
+                    initial_option: opts.model,
+                    options: supportedModels(opts.agentKind).map((m) => ({
+                      text: { tag: 'plain_text', content: m.label },
+                      value: m.value,
+                    })),
+                  },
+                  { tag: 'hr' },
+                ]
+              : []),
             {
               tag: 'markdown',
               content:
                 '**消息回复方式**\n' +
-                '_纯文本:agent 跑完一次性发出,不流式,体感最轻_\n' +
-                '_消息卡片:轻量流式 markdown 卡片,飞书原生打字机动画_',
+                '_纯文本在任务结束后发送。消息卡片实时显示回复，交互卡片还可中止任务。_',
             },
             {
               tag: 'select_static',
               name: 'message_reply',
-              // 'card' (交互卡片) is hidden from the picker for now; existing
-              // configs with `messageReply: 'card'` still work — showConfigForm
-              // displays them as 'markdown' in the form, but submitting only
-              // overwrites if the user actually picks something.
-              initial_option: opts.messageReply === 'card' ? 'markdown' : opts.messageReply,
+              initial_option: opts.messageReply,
               options: [
                 { text: { tag: 'plain_text', content: '纯文本' }, value: 'text' },
                 { text: { tag: 'plain_text', content: '消息卡片(默认)' }, value: 'markdown' },
+                { text: { tag: 'plain_text', content: '交互卡片' }, value: 'card' },
               ],
             },
             {
@@ -348,7 +363,9 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           content:
             '✅ **偏好已保存**\n\n' +
             `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
-            `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n` +
+            (opts.agentKind === 'codex'
+              ? `${codexSelectionLabel(opts)}\n`
+              : `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n`) +
             `**消息回复方式**:${replyLabel}\n` +
             `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
             `**COT 过程消息**:\`${cotLabel}\`\n` +

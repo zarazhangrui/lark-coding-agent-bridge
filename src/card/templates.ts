@@ -1,3 +1,7 @@
+import { homedir } from 'node:os';
+import { sep } from 'node:path';
+import type { CodexStatus } from '../session/codex-status';
+
 interface ButtonSpec {
   text: string;
   value: Record<string, unknown>;
@@ -78,6 +82,14 @@ export interface StatusInfo {
   activeCommentScopes?: string[];
   queue?: { active: number; waiting: number; cap: number };
   ownerState: string;
+  codex?: {
+    device: string;
+    model?: string;
+    reasoningEffort?: string;
+    scopeLabel: string;
+    last?: CodexStatus;
+    stale?: boolean;
+  };
   /** Session scope (= chatId or chatId:threadId in topic groups). */
   scope: string;
   /** Chat mode — used to label scope. */
@@ -88,6 +100,7 @@ export function statusCard(info: StatusInfo): object {
   const sessionLine = info.sessionId
     ? `\`${info.sessionId.slice(0, 8)}…\`${info.sessionStale ? ' ⚠️ 旧 cwd，下一条会新建' : ''}`
     : (info.emptySessionText ?? '(无)');
+  if (info.codex) return codexStatusCard(info, info.codex, sessionLine);
   // For topic groups, surface that the scope is per-topic so the user
   // knows /cd / /new only affect this topic.
   const scopeLine =
@@ -128,6 +141,66 @@ export function statusCard(info: StatusInfo): object {
       { text: '🔁 恢复会话', value: { cmd: 'resume' } },
       { text: '📂 工作目录', value: { cmd: 'ws.list' } },
       { text: '💡 帮助', value: { cmd: 'help' } },
+    ]),
+  ]);
+}
+
+function codexStatusCard(
+  info: StatusInfo,
+  selection: NonNullable<StatusInfo['codex']>,
+  sessionLine: string,
+): object {
+  const { model, reasoningEffort, last } = selection;
+  const scope = { p2p: '当前私聊', group: '当前群聊', topic: '当前话题' }[info.chatMode];
+  const lines = [
+    `**${scope}**　${info.activeRun ? '执行中' : '空闲'}`,
+    `**模型**　${escapeMd(model || 'Codex 默认')}　·　${escapeMd(selection.scopeLabel)}`,
+    `**推理强度**　${escapeMd(reasoningEffort || 'Codex 默认')}`,
+  ];
+  if (selection.stale) lines.push('模型列表暂未刷新，可在「模型设置」中重试。');
+  if ((last?.model && last.model !== model) ||
+      (last?.reasoningEffort && last.reasoningEffort !== reasoningEffort)) {
+    const actual = [last.model, last.reasoningEffort].filter(Boolean).join(' · ');
+    lines.push(`**最近执行**　${escapeMd(actual)}`);
+  }
+  if (last?.contextTokens !== undefined) {
+    const count = last.contextTokens.toLocaleString('en-US');
+    const limit = last.contextWindow;
+    const usage = limit
+      ? `${count} / ${limit.toLocaleString('en-US')}（${Math.round(100 * last.contextTokens / limit)}%）`
+      : `${count} tokens`;
+    lines.push(`**最近上下文**　${usage}`);
+  }
+  const cwd = info.cwd?.startsWith(homedir() + sep) ? '~' + info.cwd.slice(homedir().length) : info.cwd;
+  const [mode, max] = info.runtimeAccess.value.split('/');
+  const access: Record<string, string> = {
+    'read-only': '只读',
+    'workspace-write': '工作区可写',
+    'danger-full-access': '完全访问',
+  };
+  if (cwd) lines.push(`**工作目录**　\`${escapeCode(cwd)}\``);
+  const policy = max && max !== mode ? `（上限为${access[max] ?? escapeMd(max)}）` : '';
+  if (mode) lines.push(`**执行权限**　${access[mode] ?? escapeMd(mode)}${policy}`);
+  if (info.larkCliStatus) {
+    const identities = { app: '应用', 'user-ready': '用户', 'user-missing': '用户未授权', 'check-failed': '检查失败' };
+    lines.push(`**飞书工具身份**　${identities[info.larkCliStatus]}`);
+  }
+  if (info.queue) lines.push(`**设备任务**　执行中 ${info.queue.active}/${info.queue.cap}，排队 ${info.queue.waiting}`);
+  if (info.activeCommentScopes?.length) {
+    lines.push(`**文档评论任务**　${info.activeCommentScopes.map(id => `\`${escapeCode(id)}\``).join('，')}`);
+  }
+  lines.push(`**session**　${sessionLine}`);
+  if (info.ownerState.startsWith('failed')) lines.push('未能确认应用所有者。');
+
+  return shell(`${selection.device} · Codex`, [
+    divMd(lines.join('\n')),
+    HR,
+    actions([
+      { text: '模型设置', value: { cmd: 'model' }, style: 'primary' },
+      { text: '新会话', value: { cmd: 'new' } },
+      { text: '恢复会话', value: { cmd: 'resume' } },
+      { text: '工作目录', value: { cmd: 'ws.list' } },
+      { text: '帮助', value: { cmd: 'help' } },
     ]),
   ]);
 }
@@ -177,7 +250,7 @@ export function resumeCard(cwd: string, entries: ResumeEntry[]): object {
   return shell('🔁 恢复历史会话', elements);
 }
 
-export function helpCard(agentName = 'Agent'): object {
+export function helpCard(agentName = 'Agent', isCodex = /codex/i.test(agentName)): object {
   const escapedAgentName = escapeMd(agentName);
   return shell('💡 使用帮助', [
     divMd(
@@ -190,13 +263,17 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/cd <path>` — 切换工作目录（会重置 session）',
         '- `/ws list|save <name>|use <name>|remove <name>` — 工作目录',
         '- `/account` — 查看当前应用；`/account change` 换 appId/secret 并重连',
-        '- `/config` — 调整偏好、访问控制和 lark-cli 身份策略',
+        ...(isCodex ? [
+          '- `/config` — 设置机器人默认模型、推理强度、访问控制和 lark-cli 身份策略',
+          '- `/model` — 为当前会话或下一次任务选择模型和推理强度',
+          '- `/effort` — 调整当前模型的推理强度',
+        ] : ['- `/config` — 调整偏好、访问控制和 lark-cli 身份策略']),
         '- `/status` — 当前状态',
         '- `/stop` — 结束当前正在跑的任务（也可点卡片底部 ⏹ 终止 按钮）',
         '- `/stop comment:<scopeHash>` — 管理员停止云文档评论任务',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
         '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
-        '- `/ps` — 列出本机所有 bot,标识当前正在回复的那个',
+        '- `/ps` — 列出执行设备上的机器人，标记当前回复者',
         '- `/exit <id|#>` — 关掉指定 bot(用 `/ps` 看 id/序号)',
         '- `/reconnect` — 强制重连 WebSocket(网络抖动后 bot 没反应时用)',
         `- \`/doctor [描述]\` — 把日志和描述交给 ${escapedAgentName} 自助诊断`,
@@ -208,6 +285,7 @@ export function helpCard(agentName = 'Agent'): object {
     HR,
     actions([
       { text: '📊 状态', value: { cmd: 'status' }, style: 'primary' },
+      ...(isCodex ? [{ text: '模型设置', value: { cmd: 'model' } }] : []),
       { text: '🔁 恢复会话', value: { cmd: 'resume' } },
       { text: '📂 工作目录', value: { cmd: 'ws.list' } },
       { text: '🆕 新会话', value: { cmd: 'new' } },

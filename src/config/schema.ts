@@ -110,10 +110,14 @@ export interface AppPreferences {
   /**
    * Model the underlying agent runs with, forwarded as `--model`. The catalog
    * of valid values is agent-kind specific — see `agent/models.ts`. `undefined`
-   * or the `'default'` sentinel means "don't pass `--model`" so the agent
-   * CLI / account default applies. Default: unset.
+   * or the 'default' sentinel follows the CLI / account default. Codex
+   * may reapply it explicitly when resuming a thread. Default: unset.
    */
   model?: string;
+  /** Optional Codex effort. Omit for CLI / per-model defaults. */
+  reasoningEffort?: string;
+  /** Friendly execution host label for remote chats. Never infer a private hostname. */
+  deviceLabel?: string;
   /**
    * Whether to send a separate Lark COT process message before the final
    * answer. `brief` mirrors the lightweight tool/progress visibility from

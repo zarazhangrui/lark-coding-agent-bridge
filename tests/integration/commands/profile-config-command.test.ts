@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index';
 import { resolveAppPaths } from '../../../src/config/app-paths';
+import { saveCodexDefaults } from '../../../src/config/config-ops';
 import { getSecret, listSecretIds } from '../../../src/config/keystore';
 import {
   createDefaultProfileConfig,
@@ -111,6 +112,26 @@ describe('profile-aware account and config commands', () => {
       candidate.profiles.claude?.preferences.model === undefined,
     );
     expect(cleared.profiles.claude?.preferences.model).toBeUndefined();
+  });
+
+  it('preserves a Codex picker save while /config applies a separate identity change', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({ profile: 'codex-dev' });
+    const applied = deferred<boolean>();
+    identityPolicyMocks.applyLarkCliIdentityPolicy.mockImplementationOnce(() => applied.promise);
+    await h.command('/config submit', {
+      model: 'stale-form-model', lark_cli_identity: 'user-default', max_concurrent_runs: '7',
+    });
+    expect(identityPolicyMocks.applyLarkCliIdentityPolicy).toHaveBeenCalledOnce();
+    const picked = { model: 'new-model', reasoningEffort: 'high' };
+    await saveCodexDefaults(h.controls, picked);
+    applied.resolve(true);
+    const root = await waitForRoot(h.rootDir, (r) =>
+      r.profiles['codex-dev']?.preferences.maxConcurrentRuns === 7,
+    );
+    expect(root.profiles['codex-dev']?.preferences).toMatchObject(picked);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('new-model'));
   });
 
   it('keeps the current message reply mode when the config submit payload omits it', async () => {
@@ -243,9 +264,11 @@ describe('profile-aware account and config commands', () => {
 });
 
 async function createHarness(options: {
+  profile?: 'claude' | 'codex-dev';
   preferences?: RootConfig['profiles'][string]['preferences'];
 } = {}): Promise<{
   rootDir: string;
+  controls: Controls;
   channel: ReturnType<typeof createFakeChannel>;
   command(content: string, formValue?: Record<string, unknown>): Promise<boolean>;
 }> {
@@ -254,13 +277,14 @@ async function createHarness(options: {
   const workspace = join(rootDir, 'workspace');
   await mkdir(workspace, { recursive: true });
   const root = await writeRoot(rootDir, workspace, options.preferences);
-  const profileConfig = root.profiles.claude!;
-  const appPaths = resolveAppPaths({ rootDir, profile: 'claude' });
+  const profile = options.profile ?? 'claude';
+  const profileConfig = root.profiles[profile]!;
+  const appPaths = resolveAppPaths({ rootDir, profile });
   const channel = createFakeChannel();
   const sessions = new SessionStore(appPaths.sessionsFile);
   const workspaces = new WorkspaceStore(appPaths.workspacesFile);
   const controls = {
-    profile: 'claude',
+    profile,
     profileConfig,
     botOwnerId: 'ou-admin',
     ownerRefreshState: 'ok',
@@ -268,12 +292,13 @@ async function createHarness(options: {
     restart: vi.fn(async () => {}),
     exit: vi.fn(async () => {}),
     configPath: appPaths.configFile,
-    cfg: runtimeProfileConfig(root, 'claude'),
+    cfg: runtimeProfileConfig(root, profile),
     processId: 'proc-1',
   } satisfies Controls;
 
   return {
     rootDir,
+    controls,
     channel,
     command: (content: string, formValue?: Record<string, unknown>) =>
       tryHandleCommand({

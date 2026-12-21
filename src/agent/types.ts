@@ -1,3 +1,4 @@
+import type { ModelCatalog } from './models';
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
 
@@ -35,6 +36,7 @@ export interface AgentRunOptions {
   sessionId?: string;
   threadId?: string;
   model?: string;
+  reasoningEffort?: string;
   images?: readonly string[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
@@ -77,6 +79,7 @@ export interface AgentBotIdentity {
 }
 
 export interface AgentAdapter {
+  createModelCatalog?(cwd: string): ModelCatalog;
   readonly id: string;
   readonly displayName: string;
   isAvailable(): Promise<boolean>;

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import type { AppPreferences } from '../../../src/config/schema';
 import {
   createRootConfig,
   loadRootConfig,
@@ -10,6 +11,8 @@ import {
   saveRootConfig,
   writeActiveProfile,
 } from '../../../src/config/profile-store';
+import { saveCodexDefaults } from '../../../src/config/config-ops';
+import { saveConfig } from '../../../src/config/store';
 import { startUiServer } from '../../../src/ui/server';
 import type { UiServerHandle, UiSupervisor } from '../../../src/ui/types';
 
@@ -37,6 +40,17 @@ async function makeControls(profile: string): Promise<any> {
     refreshOwner: async () => {},
     restart: async () => {},
   };
+}
+
+async function configureCodex(preferences: AppPreferences = {}) {
+  const root = (await loadRootConfig(configPath))!;
+  root.profiles.work = createDefaultProfileConfig({
+    agentKind: 'codex',
+    accounts: { app: { ...app, id: 'cli_work' } },
+    codex: { binaryPath: 'codex' },
+    preferences,
+  });
+  await saveRootConfig(root, configPath);
 }
 
 function stubSupervisor(): UiSupervisor {
@@ -156,6 +170,63 @@ describe('ui server (supervisor-backed)', () => {
     const disk = JSON.parse(await readFile(configPath, 'utf8'));
     expect(disk.profiles.work.mode).toBe('team');
     expect(disk.profiles.claude.mode).toBe('personal');
+  });
+
+  it('keeps a saved Codex model and effort when the console has no catalog', async () => {
+    const preferences = { model: 'custom-codex-model', reasoningEffort: 'extended' };
+    await configureCodex(preferences);
+    const path = '/api/config?profile=work';
+    const config = await json(await get(path, handle.token));
+    expect(config.model).toBe(preferences.model);
+    expect(config.models).toContainEqual(expect.objectContaining({ value: preferences.model }));
+    for (const patch of [{ maxConcurrentRuns: 2 }, { model: config.model }, { model: 'unlisted' }]) {
+      expect((await post(path, handle.token, patch)).status).toBe(200);
+      expect((await loadRootConfig(configPath))!.profiles.work?.preferences).toMatchObject(preferences);
+    }
+
+    expect((await post(path, handle.token, { model: 'default' })).status).toBe(200);
+    const saved = (await loadRootConfig(configPath))!.profiles.work?.preferences;
+    expect(saved?.model).toBeUndefined();
+    expect(saved?.reasoningEffort).toBeUndefined();
+  });
+
+  it.each(['profile', 'flat'])('merges unrelated web saves with newer %s Codex defaults', async (kind) => {
+    await configureCodex({ model: 'old', reasoningEffort: 'medium' });
+    const controls = await makeControls('work');
+    const picker = await makeControls('work');
+    if (kind === 'flat') {
+      await saveConfig({ accounts: { app }, preferences: controls.cfg.preferences }, configPath);
+    }
+    online.set('work', controls);
+    const picked = { model: 'new', reasoningEffort: 'high' };
+    await saveCodexDefaults(picker, picked);
+    const path = '/api/config?profile=work';
+    const view = await json(await post(path, handle.token, { model: 'old', maxConcurrentRuns: 7 }));
+    expect(view.model).toBe(picked.model);
+    expect(controls.profileConfig.preferences).toMatchObject(picked);
+    const disk = JSON.parse(await readFile(configPath, 'utf8'));
+    const saved = kind === 'flat' ? disk : disk.profiles.work;
+    expect(saved.preferences).toMatchObject({ ...picked, maxConcurrentRuns: 7 });
+    await saveCodexDefaults(picker, {});
+    const cleared = JSON.parse(await readFile(configPath, 'utf8'));
+    const prefs = (kind === 'flat' ? cleared : cleared.profiles.work).preferences;
+    expect(prefs.model).toBeUndefined();
+    expect(prefs.reasoningEffort).toBeUndefined();
+    expect(prefs.maxConcurrentRuns).toBe(7);
+  });
+
+  it('offers models from the running Codex profile without querying the CLI', async () => {
+    await configureCodex();
+    const discovered = { value: 'future-codex', label: 'Future Codex', efforts: ['medium'] };
+    const controls = await makeControls('work');
+    controls.codexCatalog = { peek: () => ({ models: [discovered] }) };
+    online.set('work', controls);
+    const path = '/api/config?profile=work';
+    const config = await json(await get(path, handle.token));
+    expect(config.models.map((m: { value: string }) => m.value)).toEqual(['default', discovered.value]);
+    const saved = await json(await post(path, handle.token, { model: discovered.value }));
+    expect(saved.model).toBe(discovered.value);
+    expect(controls.profileConfig.preferences.model).toBe(discovered.value);
   });
 
   it('adds and removes access entries', async () => {

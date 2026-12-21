@@ -15,6 +15,7 @@ import type {
   AgentRun,
   AgentRunOptions,
 } from '../types';
+import { CodexModelCatalog } from './model-catalog';
 import { buildCodexArgs } from './argv';
 import { CodexJsonlTranslator, type CodexFinishReason } from './jsonl';
 
@@ -59,6 +60,16 @@ export class CodexAdapter implements AgentAdapter {
     this.larkChannel = opts.larkChannel;
   }
 
+  createModelCatalog(cwd: string): CodexModelCatalog {
+    return new CodexModelCatalog({
+      binary: this.binary,
+      cwd,
+      cacheDir: this.profileStateDir,
+      codexHome: this.codexHome ?? (this.inheritCodexHome ? undefined : join(this.profileStateDir, 'codex-home')),
+      ignoreUserConfig: this.ignoreUserConfig,
+    });
+  }
+
   setBotIdentity(identity: AgentBotIdentity): void {
     this.botIdentity = identity;
   }
@@ -101,6 +112,7 @@ export class CodexAdapter implements AgentAdapter {
       ignoreUserConfig: this.ignoreUserConfig,
       ignoreRules: this.ignoreRules,
       model: opts.model,
+      reasoningEffort: opts.reasoningEffort,
     });
     const envOverrides: NodeJS.ProcessEnv = buildLarkChannelEnv(this.larkChannel);
     if (this.codexHome) {
@@ -121,6 +133,7 @@ export class CodexAdapter implements AgentAdapter {
       promptChars: opts.prompt.length,
       images: opts.images?.length ?? 0,
       model: opts.model,
+      reasoningEffort: opts.reasoningEffort,
     });
 
     const stderrChunks: Buffer[] = [];

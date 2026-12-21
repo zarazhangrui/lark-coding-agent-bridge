@@ -122,8 +122,24 @@ describe('Codex argv contract', () => {
     expect(modelIdx).toBeLessThan(args.indexOf('resume'));
   });
 
-  it('omits --model when no model is selected', () => {
-    expect(buildCodexArgs({ cwd: '/repo', sandbox: 'read-only' })).not.toContain('--model');
+  it.each([undefined, 'thread-123'])('passes effort as a single TOML override for thread %s', (threadId) => {
+    const args = buildCodexArgs({
+      cwd: '/repo',
+      sandbox: 'workspace-write',
+      threadId,
+      model: 'future-model',
+      reasoningEffort: 'extended',
+    });
+    const i = args.indexOf('model_reasoning_effort="extended"');
+    expect(args[i - 1]).toBe('-c');
+    if (threadId) expect(i).toBeLessThan(args.indexOf('resume'));
+    expect(args.at(-1)).toBe('-');
+  });
+
+  it('omits both overrides for explicit CLI defaults', () => {
+    const input = { cwd: '/repo', sandbox: 'read-only' } as const;
+    expect(buildCodexArgs({ ...input, model: 'default', reasoningEffort: 'default' }))
+      .toEqual(buildCodexArgs(input));
   });
 
   it('can explicitly ignore the user config when profile isolation asks for it', () => {
