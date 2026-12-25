@@ -16,7 +16,7 @@ function encodeCwd(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, '-');
 }
 
-function claudeProjectDir(cwd: string): string {
+export function claudeProjectDir(cwd: string): string {
   return join(homedir(), '.claude', 'projects', encodeCwd(cwd));
 }
 

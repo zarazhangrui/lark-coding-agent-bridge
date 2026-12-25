@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { NormalizedMessage } from '@larksuite/channel';
@@ -151,6 +151,70 @@ describe('Claude slash command visible behavior', () => {
     expect(help).toContain('lark-cli 身份策略');
     expect(help).not.toContain('/lark');
     expect(help).not.toContain('交给 Claude');
+    expect(help).toContain('/context');
+    expect(help).toContain('/subagent');
+    expect(help).toContain('/compact');
+  });
+
+  it('handles /context before a session exists and when its transcript is missing', async () => {
+    const h = await createHarness();
+
+    await expect(h.run('/context')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('还没有 Claude Code 会话');
+
+    h.sessions.set('chat-1', 'missing-session-id', h.tmp.workspace);
+    await expect(h.run('/context')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('找不到会话转录文件');
+  });
+
+  it('handles /subagent view and switching against CLAUDE_CONFIG_DIR', async () => {
+    const h = await createHarness();
+    const settingsDir = join(h.tmp.profile, 'claude-config');
+    await mkdir(settingsDir, { recursive: true });
+    const envKeys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL_FORCE'] as const;
+    const savedEnv = new Map<string, string | undefined>();
+    for (const key of envKeys) {
+      savedEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+    process.env.CLAUDE_CONFIG_DIR = settingsDir;
+    try {
+      await expect(h.run('/subagent')).resolves.toBe(true);
+      expect(lastContent(h.channel)).toHaveProperty('card');
+      expect(JSON.stringify(lastContent(h.channel))).toContain('Subagent 模型');
+
+      await expect(h.run('/subagent use claude-sonnet-4-6')).resolves.toBe(true);
+      expect(JSON.stringify(lastContent(h.channel))).toContain('claude-sonnet-4-6');
+      const stored = JSON.parse(await readFile(join(settingsDir, 'settings.json'), 'utf8')) as {
+        env?: Record<string, string>;
+      };
+      expect(stored.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBe('claude-sonnet-4-6');
+      expect(stored.env?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE).toBe('1');
+
+      await expect(h.run('/subagent 0')).resolves.toBe(true);
+      const cleared = JSON.parse(await readFile(join(settingsDir, 'settings.json'), 'utf8')) as {
+        env?: Record<string, string>;
+      };
+      expect(cleared.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+      expect(cleared.env?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE).toBeUndefined();
+    } finally {
+      for (const key of envKeys) {
+        const value = savedEnv.get(key);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('handles /compact before a session exists and without a run executor', async () => {
+    const h = await createHarness();
+
+    await expect(h.run('/compact')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('还没有 Claude Code 会话');
+
+    h.sessions.set('chat-1', 'session-compact-test', h.tmp.workspace);
+    await expect(h.run('/compact')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('缺少 run executor');
   });
 
   it('reports lark-cli user-ready for structured user records', async () => {
