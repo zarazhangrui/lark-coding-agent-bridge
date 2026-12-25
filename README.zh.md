@@ -145,6 +145,9 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/ws remove <name>` | 删除命名工作空间 |
 | `/resume` | 恢复同 agent、工作目录、权限模式兼容的历史会话 |
 | `/status` | 查看 profile、agent、工作目录、会话、lark-cli 身份和运行状态 |
+| `/context` | 查看当前 Claude Code 上下文用量与压缩状态 |
+| `/compact [指令]` | 手动压缩当前 Claude Code 会话上下文（可选自定义摘要指令） |
+| `/subagent` | 查看或切换 Claude Code 的 subagent 模型（写入 `~/.claude/settings.json`） |
 | `/config` | 调整展示偏好、访问控制和 lark-cli 身份策略 |
 | `/invite user @某人` | 允许用户私聊使用 bot |
 | `/invite admin @某人` | 添加访问控制管理员 |

@@ -1,3 +1,18 @@
+import { DEFAULT_MODEL, supportedModels } from '../agent/models';
+import {
+  CLAUDE_SUBAGENT_FORCE_ENV,
+  CLAUDE_SUBAGENT_MODEL_ENV,
+  type SubagentSetting,
+} from '../session/claude-settings';
+import {
+  effectiveContextTokens,
+  formatCompactionTrigger,
+  formatContextStatusLine,
+  formatContextTimestamp,
+  formatTokenCount,
+  type ClaudeContextSnapshot,
+} from '../session/context';
+
 interface ButtonSpec {
   text: string;
   value: Record<string, unknown>;
@@ -67,6 +82,8 @@ export interface StatusInfo {
   sessionId?: string;
   emptySessionText?: string;
   sessionStale: boolean;
+  context?: ClaudeContextSnapshot;
+  subagent?: SubagentSetting;
   agentName: string;
   runtimeAccess: {
     label: string;
@@ -103,6 +120,18 @@ export function statusCard(info: StatusInfo): object {
     `🧩 **profile**: ${escapeMd(info.profileName)}`,
     `📁 **cwd**: ${cwdLine}`,
     `🔗 **session**: ${sessionLine}`,
+    ...(info.context ? [formatContextStatusLine(info.context)] : []),
+    ...(info.subagent
+      ? [
+          `🧬 **subagent**: ${escapeMd(subagentModelLabel(info.subagent.model))}${
+            info.subagent.model
+              ? info.subagent.force
+                ? ' · 强制'
+                : ' · 不强制'
+              : ''
+          }${info.subagent.source === 'env' ? ' _（进程环境变量）_' : ''}`,
+        ]
+      : []),
     `🤖 **agent**: ${escapeMd(info.agentName)}`,
     `🛡 **${escapeMd(info.runtimeAccess.label)}**: ${escapeMd(info.runtimeAccess.value)}`,
     ...(info.larkCliStatus ? [`🔐 **lark-cli**: ${info.larkCliStatus}`] : []),
@@ -130,6 +159,128 @@ export function statusCard(info: StatusInfo): object {
       { text: '💡 帮助', value: { cmd: 'help' } },
     ]),
   ]);
+}
+
+export function contextCard(snapshot: ClaudeContextSnapshot, modelLabel?: string): object {
+  const lines = [
+    `🔗 **session**: \`${snapshot.sessionId.slice(0, 8)}…\`${modelLabel ? ` · ${escapeMd(modelLabel)}` : ''}`,
+    `📁 **cwd**: \`${escapeCode(snapshot.cwd)}\``,
+  ];
+  const current = effectiveContextTokens(snapshot);
+  if (current) {
+    const pct =
+      snapshot.windowTokens > 0
+        ? ((current.tokens / snapshot.windowTokens) * 100).toFixed(1)
+        : '?';
+    lines.push(
+      `🧠 **当前上下文**: ${formatTokenCount(current.tokens)} / ${formatTokenCount(snapshot.windowTokens)} tokens（${pct}%）${current.afterCompact ? '（压缩后估算）' : ''}`,
+    );
+    const u = snapshot.lastUsage;
+    if (u) {
+      lines.push(
+        `　└ input ${formatTokenCount(u.inputTokens)} + cache_read ${formatTokenCount(u.cacheReadTokens)} + cache_create ${formatTokenCount(u.cacheCreationTokens)}；output ${formatTokenCount(u.outputTokens)}`,
+      );
+      lines.push(
+        `　└ 上次请求${current.afterCompact ? '（压缩前）' : ''}：${formatContextTimestamp(u.timestamp)}`,
+      );
+    }
+  } else {
+    lines.push('🧠 **当前上下文**: 尚无 assistant 用量记录');
+  }
+  if (snapshot.lastCompact) {
+    const c = snapshot.lastCompact;
+    let detail = formatCompactionTrigger(c.trigger);
+    if (typeof c.preTokens === 'number' && typeof c.postTokens === 'number') {
+      detail += `，${formatTokenCount(c.preTokens)} → ${formatTokenCount(c.postTokens)} tokens`;
+    } else if (typeof c.preTokens === 'number') {
+      detail += `，压缩前 ${formatTokenCount(c.preTokens)} tokens`;
+    }
+    lines.push(
+      `🗜 **压缩**: 已压缩 ${snapshot.compactCount} 次；最近一次 ${formatContextTimestamp(c.timestamp)}（${detail}）`,
+    );
+  } else {
+    lines.push('🗜 **压缩**: 尚未发生过上下文压缩');
+  }
+  lines.push('');
+  lines.push(
+    'ℹ️ 上下文由 Claude Code `--resume` 保存并在接近上限时自动压缩；也可发送 `/compact` 手动压缩；`/new` 可重开新会话。',
+  );
+  return shell('🧠 上下文状态', [
+    divMd(lines.join('\n')),
+    HR,
+    actions([
+      { text: '🔄 刷新', value: { cmd: 'context' }, style: 'primary' },
+      { text: '🗜 压缩', value: { cmd: 'compact' } },
+      { text: '🆕 新会话', value: { cmd: 'new' } },
+      { text: '📊 状态', value: { cmd: 'status' } },
+    ]),
+  ]);
+}
+
+function subagentModelLabel(model: string | undefined): string {
+  if (!model) return '跟随默认（未单独设置）';
+  return supportedModels('claude').find((m) => m.value === model)?.label ?? model;
+}
+
+function compactSubagentButtonLabel(label: string): string {
+  const base = label.split('→')[0]?.trim() || label;
+  const chars = Array.from(base);
+  return chars.length > 16 ? `${chars.slice(0, 15).join('')}…` : base;
+}
+
+export function subagentCard(setting: SubagentSetting): object {
+  const options = supportedModels('claude').filter((m) => m.value !== DEFAULT_MODEL);
+  const current = setting.model;
+  const lines = [
+    `**当前**: ${
+      current
+        ? `\`${escapeCode(current)}\`（${escapeMd(subagentModelLabel(current))}）`
+        : '跟随 Claude Code 默认（未单独设置）'
+    }`,
+    `**强制所有 subagent 使用该模型**: ${
+      current ? (setting.force ? '开' : '关') : '—'
+    }`,
+    `**来源**: ${
+      setting.source === 'env'
+        ? '进程环境变量'
+        : setting.source === 'settings'
+          ? `\`${escapeCode(setting.settingsPath)}\``
+          : '未设置'
+    }`,
+    '',
+    '**可选模型**',
+    `0. 跟随默认（移除 \`${CLAUDE_SUBAGENT_MODEL_ENV}\` / \`${CLAUDE_SUBAGENT_FORCE_ENV}\`）${
+      current ? '' : '  ← 当前'
+    }`,
+    ...options.map(
+      (m, i) =>
+        `${i + 1}. ${escapeMd(m.label)} — \`${escapeCode(m.value)}\`${m.value === current ? '  ← 当前' : ''}`,
+    ),
+  ];
+  if (setting.source === 'env') {
+    lines.push(
+      '',
+      '⚠️ 当前值来自进程环境变量，优先于 settings.json；如需用 `/subagent` 切换，请先从启动环境移除 `CLAUDE_CODE_SUBAGENT_MODEL`。',
+    );
+  }
+  lines.push(
+    '',
+    `修改会写入 Claude Code 的 \`settings.json\`（选模型时同时写入 \`${CLAUDE_SUBAGENT_FORCE_ENV}=1\`），下一条消息生效。`,
+  );
+
+  const buttons: ButtonSpec[] = [
+    { text: '跟随默认', value: { cmd: 'subagent.clear' } },
+    ...options.map((m): ButtonSpec => ({
+      text: compactSubagentButtonLabel(m.label),
+      value: { cmd: 'subagent.use', arg: m.value },
+      ...(m.value === current ? { style: 'primary' as const } : {}),
+    })),
+  ];
+  const rows: object[] = [];
+  for (let i = 0; i < buttons.length; i += 4) {
+    rows.push(actions(buttons.slice(i, i + 4)));
+  }
+  return shell('🧬 Subagent 模型', [divMd(lines.join('\n')), HR, ...rows]);
 }
 
 export interface ResumeEntry {
@@ -192,6 +343,9 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/account` — 查看当前应用；`/account change` 换 appId/secret 并重连',
         '- `/config` — 调整偏好、访问控制和 lark-cli 身份策略',
         '- `/status` — 当前状态',
+        '- `/context` — 当前上下文用量与压缩状态',
+        '- `/compact [指令]` — 手动压缩当前 Claude Code 会话上下文（可选自定义摘要指令）',
+        '- `/subagent` — 查看或切换 Claude Code subagent 模型',
         '- `/stop` — 结束当前正在跑的任务（也可点卡片底部 ⏹ 终止 按钮）',
         '- `/stop comment:<scopeHash>` — 管理员停止云文档评论任务',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',

@@ -4,7 +4,12 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
+import {
+  DEFAULT_MODEL,
+  modelLabel,
+  normalizeModelSelection,
+  supportedModels,
+} from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -22,9 +27,17 @@ import {
   groupMsgScopeGrantedCard,
 } from '../card/config-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
+import { recordRunSessionEvent, startRunFlow } from '../bot/run-flow';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
-import { helpCard, resumeCard, statusCard, workspacesCard } from '../card/templates';
+import {
+  contextCard,
+  helpCard,
+  resumeCard,
+  statusCard,
+  subagentCard,
+  workspacesCard,
+} from '../card/templates';
 import type { AppConfig, AppPreferences, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -62,6 +75,17 @@ import {
   type RunState,
 } from '../card/run-state';
 import { formatRelTime, listRecentSessions, type SessionSummary } from '../session/history';
+import {
+  readClaudeSubagentSetting,
+  setClaudeSubagentModel,
+  type SubagentSetting,
+} from '../session/claude-settings';
+import {
+  compactProducedNewBoundary,
+  formatCompactResult,
+  inspectClaudeSessionContext,
+  type ClaudeContextSnapshot,
+} from '../session/context';
 import {
   listCodexThreadHistory,
   type CodexThreadHistoryEntry,
@@ -173,6 +197,9 @@ const handlers: Record<string, Handler> = {
   '/ws': handleWs,
   '/resume': handleResume,
   '/status': handleStatus,
+  '/context': handleContext,
+  '/subagent': handleSubagent,
+  '/compact': handleCompact,
   '/help': handleHelp,
   '/account': handleAccount,
   '/config': handleConfig,
@@ -196,6 +223,7 @@ const handlers: Record<string, Handler> = {
 const ADMIN_COMMANDS = new Set([
   '/account',
   '/config',
+  '/subagent',
   '/ps',
   '/exit',
   '/reconnect',
@@ -813,6 +841,20 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
   const cwd = effectiveWorkspaceCwd(ctx);
   const sess = ctx.sessions.getRaw(ctx.scope);
   const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
+  const sessionStale = !isCodex && Boolean(cwd && sess && sess.cwd !== cwd);
+  const sessionCwd = sess?.cwd ?? cwd;
+  let context: ClaudeContextSnapshot | null = null;
+  if (!isCodex && sess?.sessionId && sessionCwd && !sessionStale) {
+    context = await inspectClaudeSessionContext({
+      cwd: sessionCwd,
+      sessionId: sess.sessionId,
+      modelPreference: ctx.controls.profileConfig.preferences.model,
+    }).catch(() => null);
+  }
+  let subagent: SubagentSetting | undefined;
+  if (!isCodex) {
+    subagent = await readClaudeSubagentSetting().catch(() => undefined);
+  }
   const catalogEntry =
     isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
@@ -822,7 +864,9 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     cwd,
     sessionId: isCodex ? catalogEntry?.threadId : sess?.sessionId,
     emptySessionText: isCodex ? '(未建立)' : undefined,
-    sessionStale: !isCodex && Boolean(cwd && sess && sess.cwd !== cwd),
+    sessionStale,
+    ...(context ? { context } : {}),
+    ...(subagent ? { subagent } : {}),
     agentName: ctx.agent.displayName,
     runtimeAccess: runtimeAccessStatus(ctx.controls.profileConfig),
     larkCliStatus: await larkCliStatus(ctx),
@@ -835,6 +879,247 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     chatMode: ctx.chatMode,
   });
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+}
+
+async function handleContext(_args: string, ctx: CommandContext): Promise<void> {
+  const cwd = effectiveWorkspaceCwd(ctx);
+  const sess = ctx.sessions.getRaw(ctx.scope);
+  const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
+  if (isCodex) {
+    await reply(ctx, 'ℹ️ 当前 profile 使用 Codex，`/context` 仅支持 Claude Code 会话。');
+    return;
+  }
+  if (!sess?.sessionId) {
+    await reply(ctx, 'ℹ️ 当前 chat 还没有 Claude Code 会话；发送一条消息后会自动创建。');
+    return;
+  }
+  if (cwd && sess.cwd && sess.cwd !== cwd) {
+    await reply(ctx, 'ℹ️ 当前工作目录已变化，旧会话已失效；下一条消息会新建 Claude Code 会话。');
+    return;
+  }
+  const sessionCwd = sess.cwd ?? cwd;
+  if (!sessionCwd) {
+    await reply(ctx, 'ℹ️ 当前会话缺少工作目录信息。');
+    return;
+  }
+  const snapshot = await inspectClaudeSessionContext({
+    cwd: sessionCwd,
+    sessionId: sess.sessionId,
+    modelPreference: ctx.controls.profileConfig.preferences.model,
+  }).catch(() => null);
+  if (!snapshot) {
+    await reply(
+      ctx,
+      `ℹ️ 找不到会话转录文件（\`${sess.sessionId.slice(0, 8)}…\`），可能已被清理。`,
+    );
+    return;
+  }
+  const card = contextCard(
+    snapshot,
+    modelLabel('claude', ctx.controls.profileConfig.preferences.model),
+  );
+  await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+}
+
+async function handleCompact(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.agentKind === 'codex') {
+    await reply(ctx, 'ℹ️ 当前 profile 使用 Codex，`/compact` 仅支持 Claude Code 会话。');
+    return;
+  }
+  const cwd = effectiveWorkspaceCwd(ctx);
+  const sess = ctx.sessions.getRaw(ctx.scope);
+  if (!sess?.sessionId) {
+    await reply(ctx, 'ℹ️ 当前 chat 还没有 Claude Code 会话；无需压缩，发送一条消息后会自动创建。');
+    return;
+  }
+  if (cwd && sess.cwd && sess.cwd !== cwd) {
+    await reply(ctx, 'ℹ️ 当前工作目录已变化，旧会话已失效；下一条消息会新建 Claude Code 会话。');
+    return;
+  }
+  if (!ctx.runExecutor) {
+    await reply(ctx, '当前上下文无法执行压缩（缺少 run executor）。');
+    return;
+  }
+  const sessionCwd = sess.cwd ?? cwd;
+  if (!sessionCwd) {
+    await reply(ctx, 'ℹ️ 当前会话缺少工作目录信息。');
+    return;
+  }
+  const modelPreference = ctx.controls.profileConfig.preferences.model;
+  const before = await inspectClaudeSessionContext({
+    cwd: sessionCwd,
+    sessionId: sess.sessionId,
+    modelPreference,
+  }).catch(() => null);
+  if (!before) {
+    await reply(
+      ctx,
+      `ℹ️ 找不到会话转录文件（\`${sess.sessionId.slice(0, 8)}…\`），可能已被清理。`,
+    );
+    return;
+  }
+
+  const instructions = args.trim();
+  const compactPrompt = instructions ? `/compact ${instructions}` : '/compact';
+  const capability = claudeCapability(ctx.controls.profileConfig);
+  const access =
+    ctx.chatMode === 'p2p'
+      ? canUseDm(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId)
+      : canUseGroup(ctx.controls.profileConfig, ctx.controls, ctx.msg.chatId, ctx.msg.senderId);
+  const flow = await startRunFlow({
+    scopeId: ctx.scope,
+    scope: {
+      source: 'im',
+      chatId: ctx.msg.chatId,
+      actorId: ctx.msg.senderId,
+      ...(ctx.msg.threadId ? { threadId: ctx.msg.threadId } : {}),
+    },
+    prompt: compactPrompt,
+    attachments: [],
+    access,
+    capability,
+    profileConfig: ctx.controls.profileConfig,
+    sessions: ctx.sessions,
+    ...(ctx.sessionCatalog ? { sessionCatalog: ctx.sessionCatalog } : {}),
+    workspaces: ctx.workspaces,
+    executor: ctx.runExecutor,
+    now: Date.now(),
+    stopGraceMs: getAgentStopGraceMs(ctx.controls.cfg),
+    observability: {
+      profile: ctx.controls.profile,
+      agent: capability.agentId,
+      source: 'command',
+      stage: 'compact',
+    },
+  });
+  if (!flow.ok) {
+    await reply(ctx, flow.rejectReason.userVisible);
+    return;
+  }
+
+  const { execution } = flow;
+  await reply(
+    ctx,
+    instructions ? '🗜 正在按自定义指令压缩上下文，请稍候…' : '🗜 正在压缩上下文，请稍候…',
+  );
+  let runError: string | undefined;
+  try {
+    for await (const evt of execution.subscribe()) {
+      if (evt.type === 'system') {
+        recordRunSessionEvent({
+          scopeId: ctx.scope,
+          sessions: ctx.sessions,
+          ...(ctx.sessionCatalog ? { sessionCatalog: ctx.sessionCatalog } : {}),
+          capability,
+          policy: flow.policy,
+          event: evt,
+        });
+      } else if (evt.type === 'error') {
+        runError = evt.message;
+      }
+    }
+  } catch (err) {
+    runError = err instanceof Error ? err.message : String(err);
+  }
+
+  const after = await inspectClaudeSessionContext({
+    cwd: sessionCwd,
+    sessionId: sess.sessionId,
+    modelPreference,
+  }).catch(() => null);
+  if (!after || !compactProducedNewBoundary(before, after)) {
+    const detail = runError ?? after?.lastLocalCommandOutput;
+    await reply(
+      ctx,
+      detail
+        ? `❌ 上下文压缩失败：${detail}`
+        : '⚠️ 没有检测到新的压缩结果（可能上下文很短无需压缩，或上游摘要调用失败）。可发送 `/context` 查看当前状态。',
+    );
+    return;
+  }
+  await reply(ctx, formatCompactResult(after));
+}
+
+async function handleSubagent(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.agentKind === 'codex') {
+    await reply(ctx, 'ℹ️ 当前 profile 使用 Codex，`/subagent` 仅支持 Claude Code。');
+    return;
+  }
+  const trimmed = args.trim();
+  if (!trimmed) {
+    let setting: SubagentSetting;
+    try {
+      setting = await readClaudeSubagentSetting();
+    } catch (err) {
+      log.fail('command', err, { cmd: '/subagent', step: 'read' });
+      await reply(
+        ctx,
+        `❌ 读取 Claude Code 设置失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    await ctx.channel.send(
+      ctx.msg.chatId,
+      { card: subagentCard(setting) },
+      commandReplyOptions(ctx),
+    );
+    return;
+  }
+
+  const options = supportedModels('claude').filter((m) => m.value !== DEFAULT_MODEL);
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  const verb = parts[0] ?? '';
+  let target: string;
+  if (verb === 'use' || verb === 'set') {
+    target = parts.slice(1).join(' ').trim();
+    if (!target) {
+      await reply(ctx, '用法：`/subagent` 查看；`/subagent <编号|模型值|default>` 切换。');
+      return;
+    }
+  } else if (verb === 'default' || verb === 'clear' || verb === 'off') {
+    target = DEFAULT_MODEL;
+  } else {
+    target = trimmed;
+  }
+
+  let nextModel: string | undefined;
+  if (target === DEFAULT_MODEL || target === 'default' || target === 'clear') {
+    nextModel = undefined;
+  } else if (/^\d+$/.test(target)) {
+    const index = Number.parseInt(target, 10);
+    if (index === 0) {
+      nextModel = undefined;
+    } else if (index >= 1 && index <= options.length) {
+      nextModel = options[index - 1]?.value;
+    } else {
+      await reply(ctx, '❌ 编号超出范围。发送 `/subagent` 查看可选模型。');
+      return;
+    }
+  } else {
+    const match = supportedModels('claude').find((m) => m.value === target || m.label === target);
+    if (!match || match.value === DEFAULT_MODEL) {
+      await reply(ctx, `❌ 未知模型：\`${target}\`。发送 \`/subagent\` 查看可选模型。`);
+      return;
+    }
+    nextModel = match.value;
+  }
+
+  let setting: SubagentSetting;
+  try {
+    setting = await setClaudeSubagentModel(nextModel);
+  } catch (err) {
+    log.fail('command', err, { cmd: '/subagent', step: 'save' });
+    await reply(
+      ctx,
+      `❌ 写入 Claude Code 设置失败：${err instanceof Error ? err.message : String(err)}`,
+    );
+    return;
+  }
+  await ctx.channel.send(
+    ctx.msg.chatId,
+    { card: subagentCard(setting) },
+    commandReplyOptions(ctx),
+  );
 }
 
 function formatOwnerState(ctx: CommandContext): string {
